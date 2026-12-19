@@ -447,8 +447,9 @@ def _interrupted_message(command: str, folder: Path) -> str:
     if command == "assess":
         return "Interrupted. Answers received so far are cached; run the same command again to continue."
     if command == "rename":
-        undo = shlex.join(["pictonym", "undo", str(folder)])
-        return f"Interrupted. The journal records what was done; `{undo}` reverses it."
+        # Ctrl+C during the moves is handled in apply.py, which puts everything
+        # back itself. An interrupt that reaches this point came earlier.
+        return "Interrupted before anything was renamed."
     return "Interrupted. Run the same command again to finish undoing."
 
 
@@ -546,6 +547,7 @@ def run_assess(
         suffix_penalty=settings.suffix_penalty,
         organize=settings.organize,
         allow_new_folders=settings.allow_new_folders,
+        state_dir=state_dir,
     )
     plan_path = (
         settings.plan.expanduser().resolve() if settings.plan else _new_plan_path(state_dir, timestamp)
