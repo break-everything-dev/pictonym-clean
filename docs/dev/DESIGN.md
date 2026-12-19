@@ -127,6 +127,10 @@ scan -> fingerprint -> prepare image -> model (or cache) -> parse/validate
 * Non-recursive by default. Hidden files and folders (leading `.`) are
   skipped. Symlinks are skipped (logged at debug level).
 * Results are sorted by relative POSIX path so runs are deterministic.
+* File names that are not valid UTF-8 are skipped with a warning (they
+  could not be written to the plan or log).
+* Leftover `.pictonym-tmp-*` files from an interrupted rename trigger a
+  warning that `pictonym undo` will restore them.
 * Each file gets a fingerprint: size, `mtime_ns`, and SHA-256 of its bytes.
 
 ### Image preparation (`imaging.py`)
@@ -220,6 +224,13 @@ class Backend(Protocol):
   structured-output feature is relied on (the prompt asks for JSON).
   `check()` only verifies the key variable is set.
 
+Fatal errors stop the whole run instead of failing every image in turn:
+a rejected key (401/403), an unknown model, or an unreachable URL raise
+`BackendError(fatal=True)`; assess exits with 1 and says what to fix. Cached
+answers are kept, so the rerun resumes. Five backend failures in a row also
+stop the run. Problems with one image (unreadable file, unparsable answer)
+only fail that image. Ollama model names without a tag mean `:latest`.
+
 All backends: `requests`, explicit timeouts, up to 3 attempts with
 exponential backoff (1 s, 2 s, 4 s) on connection errors, timeouts, 429 and
 5xx. Other 4xx raise `BackendError` immediately with the server's message
@@ -263,16 +274,25 @@ Input: the assessed items. Output: one target path per item.
    `FOLDER/<category>` (no category, or `--no-new-folders` and the category
    is not an existing folder -> stays where it is).
 2. Reserved names: stems of every existing entry in each destination folder
-   that is **not** a batch member (batch members' current names are free,
-   because they move). Candidates matching a reserved name are unavailable.
-3. Build a bipartite problem per destination folder. Rows = items; columns =
-   each distinct available candidate name, plus one private "fallback"
-   column per item. Value of item × candidate = its score; value of item ×
-   own fallback = `max(top_score - suffix_penalty, 0) - 0.5` (the `-0.5`
-   prefers a real name on exact ties); all other cells forbidden.
+   that is not moving: files that are not images, images outside the batch,
+   and batch members whose assessment failed (they keep their names).
+   Current names of images that will move are free. Candidates matching a
+   reserved name are unavailable.
+3. Build a bipartite problem per destination folder. Each item may take one
+   of its available candidate names, or fall back to a numbered copy of its
+   top name. Values:
+   * real name: `score + score / 1000`. The tiny bonus decides otherwise
+     equal totals in favour of the image that is more confident about the
+     name, and makes a real name beat a numbered copy of exactly equal value;
+   * numbered fallback: `f = max(top_score - suffix_penalty, 0)`.
+   Subtracting each item's `f` turns this into a maximum-weight matching
+   between items and names in which any item may stay unmatched (unmatched
+   = numbered fallback); only cells with a positive gain are allowed.
 4. Split into connected components (items linked by sharing a name) and
-   solve each with the Hungarian algorithm (pure Python, `O(n^2 m)`,
-   components are tiny in practice), maximising total value.
+   solve each with the Hungarian algorithm (pure Python), on whichever side
+   is smaller: when 1000 images share 5 names, the 5 names are the rows, so
+   the cost is `O(5^2 × 1000)`, not `O(1000^3)`. Remaining exact ties are
+   settled by path order.
 5. Items assigned their fallback get their top candidate plus the lowest
    free numeric suffix (`-2`, `-3`, ...), processed in path order.
 6. Items whose current name already equals their result are `unchanged`.
@@ -316,7 +336,9 @@ before `rename`; `rename` re-validates everything.
 2. For each `planned` item: source exists and `size`/`mtime_ns` still match
    (otherwise skip: "changed since assess"); target is inside base folder
    (reject `..`, absolute paths); targets are unique case-insensitively; a
-   target that exists on disk must be another batch member's source.
+   target that exists on disk must be another batch member's source, or
+   the source itself (a case-only rename such as `Foo.JPG` -> `foo.jpg` on
+   a case-insensitive file system).
    Problems skip that item with a warning; they never abort the whole run.
 3. Folders that must be created are created only if the plan's
    `allow_new_folders` is true (otherwise the item is skipped).
