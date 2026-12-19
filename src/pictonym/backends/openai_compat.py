@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import threading
 
-from pictonym.backends.base import BackendError, VisionRequest, get_json, post_json
+from pictonym.backends.base import BackendError, VisionRequest, clean_text, get_json, post_json
 
 log = logging.getLogger(__name__)
 
@@ -167,6 +167,6 @@ def _answer_text(data: dict, url: str) -> str:
     if isinstance(content, list):  # some servers return content parts
         content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
     if not isinstance(content, str) or not content.strip():
-        log.debug("empty answer (finish_reason=%s)", choice.get("finish_reason"))
+        log.debug("empty answer (finish_reason=%s)", clean_text(str(choice.get("finish_reason"))))
         return ""
     return content

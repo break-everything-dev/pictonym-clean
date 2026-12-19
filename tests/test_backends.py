@@ -13,9 +13,9 @@ from typing import Any
 
 import pytest
 
-from pictonym.backends import BACKENDS, BackendError, VisionRequest, base, create_backend
+from pictonym.backends import BACKENDS, BackendError, VisionRequest, base, create_backend, model_key
 from pictonym.backends.anthropic import AnthropicBackend
-from pictonym.backends.ollama import OllamaBackend, with_tag
+from pictonym.backends.ollama import OllamaBackend, similar_models, with_tag
 from pictonym.backends.openai_compat import OpenAIBackend
 
 SECRET = "test-secret-value-123"
@@ -200,14 +200,14 @@ def test_no_retry_on_400(stub, waits):
     assert "image too large for this model" in str(info.value)
 
 
-def test_timeout_is_retried_and_not_fatal(stub, waits):
+def test_read_timeout_is_not_retried(stub, waits):
     stub.default("/api/chat", Reply(200, {}, delay=1.0))
     backend = OllamaBackend(url=stub.url, model="m", timeout=0.2)
     with pytest.raises(BackendError) as info:
         backend.generate(request())
-    assert "timed out after 0.2 s" in str(info.value)
+    assert "timed out after 0.2 s" in str(info.value) and "--timeout" in str(info.value)
     assert not info.value.fatal
-    assert len(waits) == 2
+    assert len(stub.to("/api/chat")) == 1 and waits == []
 
 
 def test_unreachable_server_is_fatal(waits):
@@ -223,6 +223,20 @@ def test_error_messages_are_trimmed_and_redacted():
     cleaned = base.redact(text, (SECRET,))
     assert SECRET not in cleaned and IMAGE_B64[:40] not in cleaned
     assert "<redacted>" in cleaned and "<data>" in cleaned
+
+
+def test_a_key_echoed_cut_short_is_redacted_too():
+    assert SECRET[:8] not in base.redact(f"bad key: {SECRET[:13]}...", (SECRET,))
+
+
+def test_key_at_the_trimming_point_does_not_leak(stub, waits):
+    # The key straddles the 300-character cut: redacting after trimming would leave its start.
+    message = "x" * (base.MAX_ERROR_LENGTH - 10) + " " + SECRET
+    stub.script("/v1/chat/completions", Reply(400, {"error": {"message": message}}))
+    with pytest.raises(BackendError) as info:
+        OpenAIBackend(url=stub.url + "/v1", model="m", api_key=SECRET).generate(request())
+    assert SECRET[:6] not in str(info.value)
+    assert len(str(info.value)) < base.MAX_ERROR_LENGTH + 100
 
 
 # --------------------------------------------------------------------------- ollama
@@ -304,6 +318,21 @@ def test_ollama_check_model_not_pulled(stub):
         OllamaBackend(url=stub.url, model="llava:7b").check()
     assert info.value.fatal
     assert "is not pulled; run `ollama pull llava:7b`" in str(info.value)
+
+
+def test_ollama_check_suggests_an_installed_model(stub):
+    installed = [{"name": "qwen3-vl:2b-instruct"}, {"name": "llava:latest"}]
+    stub.default("/api/tags", Reply(200, {"models": installed}))
+    with pytest.raises(BackendError) as info:
+        OllamaBackend(url=stub.url, model="qwen3-vl:2b").check()
+    assert "did you mean qwen3-vl:2b-instruct?" in str(info.value)
+    assert similar_models("lava", ["llava:latest"]) == ["llava:latest"]
+    assert similar_models("something-else", ["llava:latest"]) == []
+
+
+def test_model_key_merges_ollama_tags():
+    assert model_key("ollama", "m") == model_key("ollama", "m:latest") == "m:latest"
+    assert model_key("openai", "m") == "m"
 
 
 def test_ollama_check_rejects_text_only_model(stub):

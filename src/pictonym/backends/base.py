@@ -4,9 +4,10 @@ A backend turns a :class:`VisionRequest` (prompts plus one prepared image)
 into the model's raw text answer. Parsing that answer is not a backend's job;
 ``analysis`` does it the same way for every backend.
 
-The HTTP helpers here retry connection errors, timeouts, 429 and 5xx with
-exponential backoff, raise :class:`BackendError` for other failures, and never
-log request bodies, so API keys and base64 image data stay out of the logs.
+The HTTP helpers here retry connection errors, 429 and 5xx with exponential
+backoff, raise :class:`BackendError` for other failures, and never log
+request bodies. Every server message is redacted (API keys, base64 data)
+before it is shortened, logged or stored.
 """
 
 from __future__ import annotations
@@ -29,8 +30,10 @@ BACKOFF_SECONDS = 1.0
 MAX_RETRY_AFTER = 30.0
 # Seconds allowed to open a connection (the read timeout is configurable).
 CONNECT_TIMEOUT = 10.0
-# Server error messages are cut to this length.
+# Server error messages are cut to this length (after redacting).
 MAX_ERROR_LENGTH = 300
+# A secret is redacted wherever its first this-many characters appear.
+SECRET_PREFIX = 8
 
 # Long runs of base64-looking characters are removed from server messages,
 # in case a server echoes part of the request back.
@@ -91,15 +94,32 @@ def _wait(seconds: float) -> None:
 
 
 def redact(text: str, secrets: tuple[str | None, ...] = ()) -> str:
-    """Remove secrets and base64 blobs from text that may end up in a log or message."""
+    """Remove secrets and base64 blobs from text that may end up in a log, plan or message.
+
+    A secret is removed wherever its first characters appear, so a server
+    that echoes a key back cut short (``sk-test-secr...``) does not leak the
+    part it kept either. Always redact *before* shortening text.
+    """
     for secret in secrets:
-        if secret:
+        if not secret:
+            continue
+        if len(secret) >= SECRET_PREFIX:
+            text = re.sub(re.escape(secret[:SECRET_PREFIX]) + r"\S*", "<redacted>", text)
+        else:
             text = text.replace(secret, "<redacted>")
     return _BASE64_RUN.sub("<data>", text)
 
 
-def error_message(response: requests.Response) -> str:
-    """Pull a short, human-readable message out of an error response.
+def clean_text(text: str, secrets: tuple[str | None, ...] = ()) -> str:
+    """Redact, then put on one line, then shorten: safe to log or store."""
+    text = " ".join(redact(text, secrets).split())
+    if len(text) > MAX_ERROR_LENGTH:
+        text = text[: MAX_ERROR_LENGTH - 3] + "..."
+    return text
+
+
+def error_message(response: requests.Response, secrets: tuple[str | None, ...] = ()) -> str:
+    """Pull a short, human-readable, redacted message out of an error response.
 
     Understands the usual shapes: ``{"error": "..."}`` (Ollama),
     ``{"error": {"message": "..."}}`` (OpenAI, Anthropic), and plain text.
@@ -115,12 +135,9 @@ def error_message(response: requests.Response) -> str:
             error = error.get("message", error)
         if error:
             message = str(error)
-    if not message:
+    if not message.strip():
         message = response.text.strip() or response.reason or "no details"
-    message = " ".join(message.split())
-    if len(message) > MAX_ERROR_LENGTH:
-        message = message[: MAX_ERROR_LENGTH - 3] + "..."
-    return message
+    return clean_text(message, secrets) or "no details"
 
 
 def _connection_reason(exc: requests.ConnectionError) -> str:
@@ -131,7 +148,14 @@ def _connection_reason(exc: requests.ConnectionError) -> str:
         return match.group(1).strip()
     if "RemoteDisconnected" in text or "Connection aborted" in text:
         return "the server closed the connection"
-    return text if len(text) <= MAX_ERROR_LENGTH else text[: MAX_ERROR_LENGTH - 3] + "..."
+    return text
+
+
+def _read_timeout(url: str, timeout: float) -> BackendError:
+    """The (not retried, not fatal) error for a model that answered too slowly."""
+    return BackendError(
+        f"timed out after {timeout:g} s waiting for {url}; a slow model may need a longer --timeout"
+    )
 
 
 def _is_retryable(status: int) -> bool:
@@ -159,12 +183,13 @@ def send(
 ) -> requests.Response:
     """Send one HTTP request with retries and return the successful response.
 
-    Connection errors, timeouts, 429 and 5xx are retried (up to ``attempts``
-    tries, waiting 1 s, 2 s, ... or longer if the server sends
-    ``Retry-After``). Any other status of 400 or more raises
-    :class:`BackendError` straight away with the server's message. 401, 403
-    and 404 are marked fatal, as is a server that cannot be reached at all.
-    ``secrets`` are removed from any error message.
+    Connection errors, 429 and 5xx are retried (up to ``attempts`` tries,
+    waiting 1 s, 2 s, ... or longer if the server sends ``Retry-After``).
+    A read timeout is *not* retried: the model is just slow, and asking again
+    would only pile more work on the server. Any other status of 400 or more
+    raises :class:`BackendError` straight away with the server's message.
+    401, 403 and 404 are marked fatal, as is a server that cannot be reached
+    at all. ``secrets`` are removed from every message.
     """
     last_error: BackendError | None = None
     for attempt in range(1, attempts + 1):
@@ -173,15 +198,16 @@ def send(
             response = requests.request(
                 method, url, json=json_body, headers=headers, timeout=(CONNECT_TIMEOUT, timeout)
             )
-        except requests.Timeout:
-            last_error = BackendError(f"timed out after {timeout:g} s waiting for {url}")
-            wait = 0.0
-        except requests.ConnectionError as exc:
-            reason = redact(_connection_reason(exc), secrets)
+        except requests.ReadTimeout:
+            raise _read_timeout(url, timeout) from None
+        except requests.ConnectionError as exc:  # includes failing to connect in time
+            if "Read timed out" in str(exc):  # a timeout while reading the body comes this way
+                raise _read_timeout(url, timeout) from None
+            reason = clean_text(_connection_reason(exc), secrets)
             last_error = BackendError(f"cannot reach {url}: {reason}", fatal=True)
             wait = 0.0
         except requests.RequestException as exc:
-            raise BackendError(f"request to {url} failed: {redact(str(exc), secrets)}") from None
+            raise BackendError(f"request to {url} failed: {clean_text(str(exc), secrets)}") from None
         else:
             elapsed = time.monotonic() - started
             log.debug(
@@ -195,7 +221,7 @@ def send(
             )
             if response.status_code < 400:
                 return response
-            message = redact(error_message(response), secrets)
+            message = error_message(response, secrets)
             status = response.status_code
             if not _is_retryable(status):
                 fatal = status in (401, 403, 404)

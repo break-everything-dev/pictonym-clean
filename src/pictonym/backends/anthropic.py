@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 
-from pictonym.backends.base import BackendError, VisionRequest, get_json, post_json
+from pictonym.backends.base import BackendError, VisionRequest, clean_text, get_json, post_json
 
 log = logging.getLogger(__name__)
 
@@ -113,5 +113,5 @@ class AnthropicBackend:
             if isinstance(block, dict) and block.get("type") == "text"
         )
         if data.get("stop_reason") not in (None, "end_turn"):
-            log.debug("Anthropic stopped early: stop_reason=%s", data.get("stop_reason"))
+            log.debug("Anthropic stopped early: stop_reason=%s", clean_text(str(data.get("stop_reason"))))
         return text

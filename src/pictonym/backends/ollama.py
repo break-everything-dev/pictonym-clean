@@ -9,9 +9,10 @@ the run.
 
 from __future__ import annotations
 
+import difflib
 import logging
 
-from pictonym.backends.base import BackendError, VisionRequest, get_json, post_json
+from pictonym.backends.base import BackendError, VisionRequest, clean_text, get_json, post_json
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +27,26 @@ def with_tag(name: str) -> str:
     """
     last_part = name.rsplit("/", 1)[-1]
     return name if ":" in last_part else f"{name}:latest"
+
+
+def similar_models(wanted: str, installed: list[str]) -> list[str]:
+    """Installed models the user probably meant: names that start with ``wanted``, else close spellings.
+
+    >>> similar_models("qwen3-vl:2b", ["llava:latest", "qwen3-vl:2b-instruct"])
+    ['qwen3-vl:2b-instruct']
+    >>> similar_models("lava", ["llava:latest", "qwen3-vl:2b-instruct"])
+    ['llava:latest']
+    """
+    starting = [name for name in installed if name.startswith(wanted)]
+    if starting:
+        return starting[:3]
+    by_full_name = difflib.get_close_matches(wanted, installed, n=3, cutoff=0.6)
+    if by_full_name:
+        return by_full_name
+    # Compare without tags too: "lava" vs "llava:latest".
+    bare = {name.split(":")[0]: name for name in installed}
+    close = difflib.get_close_matches(wanted.split(":")[0], list(bare), n=3, cutoff=0.6)
+    return [bare[name] for name in close]
 
 
 class OllamaBackend:
@@ -78,19 +99,19 @@ class OllamaBackend:
 
     def check(self) -> None:
         """Check that the server answers, the model is pulled and (if the server says) sees images."""
-        names = {with_tag(str(entry.get(key))) for entry in self.list_models() for key in ("name", "model")}
-        if with_tag(self.model) not in names:
+        installed = sorted({str(entry.get("name") or entry.get("model")) for entry in self.list_models()})
+        if with_tag(self.model) not in {with_tag(name) for name in installed}:
+            hint = similar_models(self.model, installed)
+            did_you_mean = f"did you mean {' or '.join(hint)}? Otherwise " if hint else ""
             raise BackendError(
-                f"model {self.model} is not pulled; run `ollama pull {self.model}`", fatal=True
+                f"model {self.model} is not pulled; {did_you_mean}run `ollama pull {self.model}`", fatal=True
             )
         capabilities = self._capabilities()
         if capabilities and "vision" not in capabilities:
             raise BackendError(
                 f"model {self.model} does not accept images; choose a vision model", fatal=True
             )
-        log.debug(
-            "Ollama at %s has model %s (capabilities: %s)", self.url, self.model, capabilities or "unknown"
-        )
+        log.debug("Ollama at %s has %s (capabilities: %s)", self.url, self.model, capabilities or "unknown")
 
     def _capabilities(self) -> list[str]:
         """What the model can do, from ``POST /api/show``; empty if the server does not say."""
@@ -160,5 +181,5 @@ class OllamaBackend:
         if not isinstance(message, dict) or not isinstance(message.get("content"), str):
             raise BackendError(f"{url} answered without a message")
         if data.get("done_reason") not in (None, "stop"):
-            log.debug("Ollama stopped early: done_reason=%s", data.get("done_reason"))
+            log.debug("Ollama stopped early: done_reason=%s", clean_text(str(data.get("done_reason"))))
         return message["content"]

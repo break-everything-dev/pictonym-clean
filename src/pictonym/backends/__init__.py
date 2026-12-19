@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pictonym.backends.anthropic import AnthropicBackend
 from pictonym.backends.base import Backend, BackendError, VisionRequest
-from pictonym.backends.ollama import OllamaBackend
+from pictonym.backends.ollama import OllamaBackend, with_tag
 from pictonym.backends.openai_compat import OpenAIBackend
 
 BACKENDS: dict[str, type] = {
@@ -19,7 +19,7 @@ BACKENDS: dict[str, type] = {
     "anthropic": AnthropicBackend,
 }
 
-__all__ = ["BACKENDS", "Backend", "BackendError", "VisionRequest", "create_backend"]
+__all__ = ["BACKENDS", "Backend", "BackendError", "VisionRequest", "create_backend", "model_key"]
 
 
 def create_backend(
@@ -28,3 +28,16 @@ def create_backend(
     """Build the backend called ``name``; raises ``KeyError`` for an unknown name."""
     backend_class = BACKENDS[name]
     return backend_class(url=url, model=model, api_key=api_key, api_key_env=api_key_env, timeout=timeout)
+
+
+def model_key(backend_name: str, model: str) -> str:
+    """The model name as it goes into cache keys, so one model always has one name.
+
+    Ollama treats ``llava`` and ``llava:latest`` as the same model.
+
+    >>> model_key("ollama", "llava"), model_key("ollama", "llava:7b"), model_key("openai", "gpt")
+    ('llava:latest', 'llava:7b', 'gpt')
+    """
+    if backend_name == "ollama":
+        return with_tag(model)
+    return model
