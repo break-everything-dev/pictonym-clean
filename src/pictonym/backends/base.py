@@ -1,0 +1,249 @@
+"""What every backend shares: the request shape, the error type and HTTP retries.
+
+A backend turns a :class:`VisionRequest` (prompts plus one prepared image)
+into the model's raw text answer. Parsing that answer is not a backend's job;
+``analysis`` does it the same way for every backend.
+
+The HTTP helpers here retry connection errors, timeouts, 429 and 5xx with
+exponential backoff, raise :class:`BackendError` for other failures, and never
+log request bodies, so API keys and base64 image data stay out of the logs.
+"""
+
+from __future__ import annotations
+
+import base64
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+import requests
+
+log = logging.getLogger(__name__)
+
+# Attempts per request, and the first wait between attempts (doubled each time: 1 s, 2 s, 4 s...).
+MAX_ATTEMPTS = 3
+BACKOFF_SECONDS = 1.0
+# Longest wait we accept from a server's Retry-After header.
+MAX_RETRY_AFTER = 30.0
+# Seconds allowed to open a connection (the read timeout is configurable).
+CONNECT_TIMEOUT = 10.0
+# Server error messages are cut to this length.
+MAX_ERROR_LENGTH = 300
+
+# Long runs of base64-looking characters are removed from server messages,
+# in case a server echoes part of the request back.
+_BASE64_RUN = re.compile(r"[A-Za-z0-9+/=]{80,}")
+# "[Errno 111] Connection refused" inside requests' long connection error messages.
+_ERRNO_REASON = re.compile(r"\[Errno -?\d+\] ([^'\")\]]+)")
+
+
+@dataclass
+class VisionRequest:
+    """One question about one image, in a backend-neutral shape."""
+
+    system: str
+    prompt: str
+    image: bytes = field(repr=False)  # never shown in logs or reprs
+    mime: str
+    schema: dict[str, Any] | None = None
+    temperature: float = 0.2
+    max_tokens: int = 600
+
+    def image_base64(self) -> str:
+        """The image as base64 text, as most APIs expect it."""
+        return base64.b64encode(self.image).decode("ascii")
+
+
+class BackendError(Exception):
+    """A model request failed.
+
+    ``status`` is the HTTP status, or ``None`` when no answer came back.
+    ``fatal`` means every following request would fail the same way (server
+    unreachable, key rejected, model missing), so the run should stop instead
+    of marking image after image as failed.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None, fatal: bool = False) -> None:
+        super().__init__(message)
+        self.status = status
+        self.fatal = fatal
+
+
+class Backend(Protocol):
+    """The interface every backend class implements."""
+
+    name: str
+
+    def check(self) -> None:
+        """Fast reachability/model check; raises :class:`BackendError`."""
+        ...
+
+    def generate(self, req: VisionRequest) -> str:
+        """Send one request and return the model's raw text answer."""
+        ...
+
+
+def _wait(seconds: float) -> None:
+    """Sleep between attempts (a separate function so tests can skip the wait)."""
+    time.sleep(seconds)
+
+
+def redact(text: str, secrets: tuple[str | None, ...] = ()) -> str:
+    """Remove secrets and base64 blobs from text that may end up in a log or message."""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "<redacted>")
+    return _BASE64_RUN.sub("<data>", text)
+
+
+def error_message(response: requests.Response) -> str:
+    """Pull a short, human-readable message out of an error response.
+
+    Understands the usual shapes: ``{"error": "..."}`` (Ollama),
+    ``{"error": {"message": "..."}}`` (OpenAI, Anthropic), and plain text.
+    """
+    message = ""
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        error = data.get("error", data.get("message"))
+        if isinstance(error, dict):
+            error = error.get("message", error)
+        if error:
+            message = str(error)
+    if not message:
+        message = response.text.strip() or response.reason or "no details"
+    message = " ".join(message.split())
+    if len(message) > MAX_ERROR_LENGTH:
+        message = message[: MAX_ERROR_LENGTH - 3] + "..."
+    return message
+
+
+def _connection_reason(exc: requests.ConnectionError) -> str:
+    """The useful part of a connection error ("Connection refused"), not urllib3's whole story."""
+    text = str(exc)
+    match = _ERRNO_REASON.search(text)
+    if match:
+        return match.group(1).strip()
+    if "RemoteDisconnected" in text or "Connection aborted" in text:
+        return "the server closed the connection"
+    return text if len(text) <= MAX_ERROR_LENGTH else text[: MAX_ERROR_LENGTH - 3] + "..."
+
+
+def _is_retryable(status: int) -> bool:
+    return status == 429 or status >= 500
+
+
+def _retry_after(response: requests.Response) -> float:
+    """Seconds the server asked us to wait (0 if it did not say)."""
+    value = response.headers.get("Retry-After", "")
+    try:
+        return min(max(float(value), 0.0), MAX_RETRY_AFTER)
+    except ValueError:
+        return 0.0
+
+
+def send(
+    method: str,
+    url: str,
+    *,
+    json_body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float,
+    secrets: tuple[str | None, ...] = (),
+    attempts: int = MAX_ATTEMPTS,
+) -> requests.Response:
+    """Send one HTTP request with retries and return the successful response.
+
+    Connection errors, timeouts, 429 and 5xx are retried (up to ``attempts``
+    tries, waiting 1 s, 2 s, ... or longer if the server sends
+    ``Retry-After``). Any other status of 400 or more raises
+    :class:`BackendError` straight away with the server's message. 401, 403
+    and 404 are marked fatal, as is a server that cannot be reached at all.
+    ``secrets`` are removed from any error message.
+    """
+    last_error: BackendError | None = None
+    for attempt in range(1, attempts + 1):
+        started = time.monotonic()
+        try:
+            response = requests.request(
+                method, url, json=json_body, headers=headers, timeout=(CONNECT_TIMEOUT, timeout)
+            )
+        except requests.Timeout:
+            last_error = BackendError(f"timed out after {timeout:g} s waiting for {url}")
+            wait = 0.0
+        except requests.ConnectionError as exc:
+            reason = redact(_connection_reason(exc), secrets)
+            last_error = BackendError(f"cannot reach {url}: {reason}", fatal=True)
+            wait = 0.0
+        except requests.RequestException as exc:
+            raise BackendError(f"request to {url} failed: {redact(str(exc), secrets)}") from None
+        else:
+            elapsed = time.monotonic() - started
+            log.debug(
+                "%s %s -> %d in %.1f s (attempt %d/%d)",
+                method,
+                url,
+                response.status_code,
+                elapsed,
+                attempt,
+                attempts,
+            )
+            if response.status_code < 400:
+                return response
+            message = redact(error_message(response), secrets)
+            status = response.status_code
+            if not _is_retryable(status):
+                fatal = status in (401, 403, 404)
+                raise BackendError(f"{url} answered {status}: {message}", status=status, fatal=fatal)
+            last_error = BackendError(f"{url} answered {status}: {message}", status=status)
+            wait = _retry_after(response)
+        if attempt < attempts:
+            delay = max(BACKOFF_SECONDS * 2 ** (attempt - 1), wait)
+            log.warning("%s; retrying in %g s (attempt %d/%d)", last_error, delay, attempt + 1, attempts)
+            _wait(delay)
+    assert last_error is not None  # the loop always sets it before falling through
+    raise last_error
+
+
+def post_json(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float,
+    secrets: tuple[str | None, ...] = (),
+    attempts: int = MAX_ATTEMPTS,
+) -> dict[str, Any]:
+    """POST a JSON body (with retries, see :func:`send`) and return the JSON answer as a dict."""
+    response = send(
+        "POST", url, json_body=payload, headers=headers, timeout=timeout, secrets=secrets, attempts=attempts
+    )
+    return _json_object(response, url)
+
+
+def get_json(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float,
+    secrets: tuple[str | None, ...] = (),
+    attempts: int = MAX_ATTEMPTS,
+) -> dict[str, Any]:
+    """GET a URL (with retries, see :func:`send`) and return the JSON answer as a dict."""
+    response = send("GET", url, headers=headers, timeout=timeout, secrets=secrets, attempts=attempts)
+    return _json_object(response, url)
+
+
+def _json_object(response: requests.Response, url: str) -> dict[str, Any]:
+    try:
+        data = response.json()
+    except ValueError:
+        raise BackendError(f"{url} did not answer with JSON") from None
+    if not isinstance(data, dict):
+        raise BackendError(f"{url} answered with unexpected JSON (not an object)")
+    return data

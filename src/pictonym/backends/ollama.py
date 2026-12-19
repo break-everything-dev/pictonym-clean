@@ -1,0 +1,164 @@
+"""Ollama backend: a local model served by ``ollama serve``.
+
+Uses ``POST /api/chat`` with the image in the user message's ``images``
+list, the answer schema as ``format`` (structured output) and ``think: false``
+so thinking models answer straight away. Older servers that reject ``think``
+are retried once without it, and the field is then left out for the rest of
+the run.
+"""
+
+from __future__ import annotations
+
+import logging
+
+from pictonym.backends.base import BackendError, VisionRequest, get_json, post_json
+
+log = logging.getLogger(__name__)
+
+CHECK_TIMEOUT = 10.0
+
+
+def with_tag(name: str) -> str:
+    """``llava`` -> ``llava:latest``; names that already have a tag are kept.
+
+    The tag is after the last ``/``, so a registry port (``host:5000/llava``)
+    is not mistaken for a tag.
+    """
+    last_part = name.rsplit("/", 1)[-1]
+    return name if ":" in last_part else f"{name}:latest"
+
+
+class OllamaBackend:
+    """Talks to an Ollama server's native API."""
+
+    name = "ollama"
+    default_url = "http://localhost:11434"
+    default_model: str | None = None  # the user must choose a model they have pulled
+    default_api_key_env: str | None = None
+
+    def __init__(
+        self,
+        *,
+        url: str,
+        model: str,
+        api_key: str | None = None,
+        api_key_env: str | None = None,
+        timeout: float = 300.0,
+    ) -> None:
+        self.url = url.rstrip("/")
+        self.model = model
+        self.timeout = timeout
+        self._api_key = api_key or None
+        self.api_key_env = api_key_env
+        self._send_think = True
+
+    def _headers(self) -> dict[str, str]:
+        # Plain Ollama needs no key; one is sent only if configured (e.g. behind a proxy).
+        if self._api_key:
+            return {"Authorization": f"Bearer {self._api_key}"}
+        return {}
+
+    def list_models(self, *, attempts: int = 3) -> list[dict]:
+        """The models the server has pulled (entries of ``GET /api/tags``)."""
+        try:
+            data = get_json(
+                f"{self.url}/api/tags",
+                headers=self._headers(),
+                timeout=CHECK_TIMEOUT,
+                secrets=(self._api_key,),
+                attempts=attempts,
+            )
+        except BackendError as exc:
+            if exc.status is None:
+                message = f"cannot reach Ollama at {self.url}: is it running? Use --url for another address"
+            else:
+                message = f"Ollama at {self.url} did not list its models ({exc})"
+            raise BackendError(message, status=exc.status, fatal=True) from None
+        return [entry for entry in data.get("models") or [] if isinstance(entry, dict)]
+
+    def check(self) -> None:
+        """Check that the server answers, the model is pulled and (if the server says) sees images."""
+        names = {with_tag(str(entry.get(key))) for entry in self.list_models() for key in ("name", "model")}
+        if with_tag(self.model) not in names:
+            raise BackendError(
+                f"model {self.model} is not pulled; run `ollama pull {self.model}`", fatal=True
+            )
+        capabilities = self._capabilities()
+        if capabilities and "vision" not in capabilities:
+            raise BackendError(
+                f"model {self.model} does not accept images; choose a vision model", fatal=True
+            )
+        log.debug(
+            "Ollama at %s has model %s (capabilities: %s)", self.url, self.model, capabilities or "unknown"
+        )
+
+    def _capabilities(self) -> list[str]:
+        """What the model can do, from ``POST /api/show``; empty if the server does not say."""
+        try:
+            data = post_json(
+                f"{self.url}/api/show",
+                {"model": self.model},
+                headers=self._headers(),
+                timeout=CHECK_TIMEOUT,
+                secrets=(self._api_key,),
+                attempts=1,
+            )
+        except BackendError as exc:
+            log.debug("cannot read capabilities of %s: %s", self.model, exc)
+            return []
+        capabilities = data.get("capabilities")
+        return [str(c) for c in capabilities] if isinstance(capabilities, list) else []
+
+    def _payload(self, req: VisionRequest) -> dict:
+        payload: dict = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": req.system},
+                {"role": "user", "content": req.prompt, "images": [req.image_base64()]},
+            ],
+            "stream": False,
+            "options": {"temperature": req.temperature, "num_predict": req.max_tokens},
+        }
+        if req.schema is not None:
+            payload["format"] = req.schema
+        if self._send_think:
+            payload["think"] = False
+        return payload
+
+    def generate(self, req: VisionRequest) -> str:
+        """Ask the model about one image and return its raw text answer."""
+        url = f"{self.url}/api/chat"
+        try:
+            data = post_json(
+                url,
+                self._payload(req),
+                headers=self._headers(),
+                timeout=self.timeout,
+                secrets=(self._api_key,),
+            )
+        except BackendError as exc:
+            if exc.status == 404:
+                raise BackendError(
+                    f"model {self.model} not found at {self.url}; run `ollama pull {self.model}`",
+                    status=404,
+                    fatal=True,
+                ) from None
+            # The model's own name may contain "think"; only the rest of the message counts.
+            about_think = "think" in str(exc).replace(self.model, "").lower()
+            if not (self._send_think and exc.status == 400 and about_think):
+                raise
+            log.info("Ollama rejected the 'think' option; retrying without it for the rest of the run")
+            self._send_think = False
+            data = post_json(
+                url,
+                self._payload(req),
+                headers=self._headers(),
+                timeout=self.timeout,
+                secrets=(self._api_key,),
+            )
+        message = data.get("message")
+        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+            raise BackendError(f"{url} answered without a message")
+        if data.get("done_reason") not in (None, "stop"):
+            log.debug("Ollama stopped early: done_reason=%s", data.get("done_reason"))
+        return message["content"]
