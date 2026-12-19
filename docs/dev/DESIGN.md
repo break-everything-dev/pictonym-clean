@@ -57,9 +57,9 @@ Common options: `--state-dir PATH` (default `FOLDER/.pictonym`),
 | `--model NAME` | per backend (see below) | Model name |
 | `--url URL` | per backend | Server/base URL |
 | `--api-key-env VAR` | per backend | Environment variable holding the API key |
-| `--recursive` | off | Include images in subfolders |
-| `--organize` | off | Also choose a theme folder per image (relocate) |
-| `--no-new-folders` | off | With `--organize`: only use folders that already exist |
+| `--recursive` / `--no-recursive` | off | Include images in subfolders |
+| `--organize` / `--no-organize` | off | Also choose a theme folder per image (relocate) |
+| `--no-new-folders` / `--new-folders` | new folders allowed | With `--organize`: only use folders that already exist |
 | `--candidates N` | 3 | Names asked per image (1–5) |
 | `--max-words N` | 3 | Words per name (1–6) |
 | `--style {kebab,snake,title}` | `kebab` | `misty-mountain-lake`, `misty_mountain_lake`, `Misty Mountain Lake` |
@@ -148,16 +148,21 @@ the conversion step that lets any model see any format.
 
 ### Prompts (`prompts.py`, `prompts/*.txt`)
 
-* `prompts/system.txt` and `prompts/naming.txt` are `string.Template` files
-  (`$max_words`, `$candidates`, `$category_block`), so JSON examples in the
-  prompt need no brace escaping.
+* `prompts/system.txt` and `prompts/naming.txt` are `string.Template` files,
+  so JSON in the prompt needs no brace escaping. Placeholders: `$candidates`,
+  `$max_words`, `$word_range` ("2 or 3"), `$good_examples` (example names
+  cut to the word limit), `$category_block` and `$category_shape`. The full
+  list and the reasoning behind the wording are in `docs/prompts.md`.
+* The prompt shows the answer's *shape* with placeholders, never a filled-in
+  example answer: small models copy example scores and rationales verbatim.
 * `category_block` is empty unless `--organize`. With `--organize` it lists
   the existing subfolders of FOLDER (and, if new folders are allowed, a
   short list of suggested broad themes), and says whether new folders may be
   invented.
 * The rendered prompts plus the JSON schema are hashed (`prompt_hash`, first
   12 hex chars of SHA-256). The hash goes into the cache key and the plan.
-* `--prompt-dir` replaces either file if present there.
+* `--prompt-dir` replaces either file if present there. A missing folder is
+  a usage error; other `.txt` files in it get a warning (likely typos).
 
 ### Model answer format
 
@@ -180,12 +185,17 @@ on purpose: describing before naming improves the names.
 
 Parsing (`analysis.py`) is forgiving and never trusts the model:
 
-* Strip code fences; take the first balanced `{...}` object; `json.loads`.
-* `candidates` missing or not a list -> parse error.
+* Strip `<think>` blocks and code fences; use the first balanced `{...}`
+  object that parses and has `candidates` (stray braces in prose are
+  skipped).
+* `candidates` missing or not a list -> parse error. Candidates given as
+  bare strings are accepted (score 0); names that are not strings are
+  rejected.
 * Each name goes through `naming.normalize_words` (see below); empty names
   are dropped. Scores are coerced to int and clamped to 0–100 (missing or
   non-numeric -> 0, logged). Rationale is trimmed to 200 characters.
-* Duplicate names (after normalising) keep the highest score.
+* Duplicate names (after normalising), including the same words reordered,
+  keep the highest score.
 * Candidates are sorted by score, best first, and cut to `--candidates`.
 * Zero valid candidates -> parse error.
 * On a parse error the request is retried once; a second failure marks the
@@ -212,18 +222,23 @@ class Backend(Protocol):
   `options: {temperature, num_predict}`, `think: false` (thinking models
   would otherwise spend minutes reasoning; if the server rejects the field,
   retry once without it). `check()` calls `GET {url}/api/tags` and fails
-  with "model X is not pulled; run `ollama pull X`" when it is missing.
+  with "model X is not pulled; run `ollama pull X`" when it is missing
+  (suggesting close matches that are installed), then `POST /api/show` to
+  refuse a model without the vision capability.
 * **openai**: `POST {url}/chat/completions` with content parts
   `[{"type":"text"}, {"type":"image_url","image_url":{"url":"data:...;base64,..."}}]`,
   `response_format: {"type":"json_schema", ...}`. If the server answers 400
   and mentions `response_format`/`json_schema`, retry once without it and
-  remember that for the rest of the run. `Authorization: Bearer` only when
-  the key variable is set. `check()` calls `GET {url}/models`; a 404 there is
-  not fatal (some servers lack it).
+  remember that for the rest of the run. The same goes for `max_tokens`
+  (switch to `max_completion_tokens`) and `temperature` (drop it), which
+  some hosted models reject. `Authorization: Bearer` only when the key
+  variable is set. `check()` calls `GET {url}/models` with the key; 401/403
+  are fatal, a 404 is not (some local servers lack the endpoint).
 * **anthropic**: `POST {url}/v1/messages`, headers `x-api-key`,
   `anthropic-version: 2023-06-01`; image block then text block; no
   structured-output feature is relied on (the prompt asks for JSON).
-  `check()` only verifies the key variable is set.
+  `check()` calls `GET {url}/v1/models` to catch a missing or rejected key
+  before the first image.
 
 Fatal errors stop the whole run instead of failing every image in turn:
 a rejected key (401/403), an unknown model, or an unreachable URL raise
@@ -232,10 +247,13 @@ answers are kept, so the rerun resumes. Five backend failures in a row also
 stop the run. Problems with one image (unreadable file, unparsable answer)
 only fail that image. Ollama model names without a tag mean `:latest`.
 
-All backends: `requests`, explicit timeouts, up to 3 attempts with
-exponential backoff (1 s, 2 s, 4 s) on connection errors, timeouts, 429 and
-5xx. Other 4xx raise `BackendError` immediately with the server's message
-(trimmed). API keys and image data are never logged.
+All backends: `requests`, explicit timeouts, up to 3 attempts (waiting 1 s,
+then 2 s, or the server's `Retry-After` up to 30 s) on connection errors, 429
+and 5xx. A read timeout is not retried: on a slow local server the request
+is still running, and asking again only piles up work. That image fails with
+a hint to raise `--timeout`. Other 4xx raise `BackendError` immediately with
+the server's message, which is redacted (API key removed) *before* it is
+trimmed. API keys and image data are never logged.
 
 Adding a backend = one module + one line in `backends/__init__.py`
 (`BACKENDS = {"ollama": OllamaBackend, ...}`).
@@ -264,6 +282,8 @@ still appends.
   `Stem 2`.
 * Name keys for clash checks are case-insensitive: `key = stem.casefold()`.
 * Extensions are kept but lower-cased (`.JPG` -> `.jpg`).
+* Each word is cut to 24 characters, so a runaway "word" from a model can't
+  push a name past the 255-byte file-name limit.
 * Folder names (categories) use the same rules, max 2 words; an existing
   folder that matches case-insensitively is used with its real spelling.
 
@@ -274,23 +294,31 @@ Input: the assessed items. Output: one target path per item.
 1. Each item has a destination folder: its own folder, or with `--organize`
    `FOLDER/<category>` (no category, or `--no-new-folders` and the category
    is not an existing folder -> stays where it is).
-2. Reserved names: stems of every existing entry in each destination folder
-   that is not moving: files that are not images, images outside the batch,
-   and batch members whose assessment failed (they keep their names).
-   Current names of images that will move are free. Candidates matching a
-   reserved name are unavailable.
+2. Reserved names, per destination folder: the stems of images that are
+   not moving (images outside the batch, and batch members whose assessment
+   failed: they keep their names), and the exact full names of other files
+   (`notes.txt` blocks only `notes.txt`, not `notes.jpg`). Current names of
+   images that will move are free. Candidates matching a reserved name are
+   unavailable.
+   **Incumbents keep their names:** an image whose current stem is one of
+   its own candidates keeps that name, even if a newcomer scores higher, so
+   re-running assess on a folder that is already tidy changes nothing.
 3. Build a bipartite problem per destination folder. Each item may take one
    of its available candidate names, or fall back to a numbered copy of its
    top name. Values:
-   * real name: `score + score / 1000`. The tiny bonus decides otherwise
-     equal totals in favour of the image that is more confident about the
-     name, and makes a real name beat a numbered copy of exactly equal value;
+   * real name: `score + score / 1000`, plus a small constant. The tiny
+     bonus decides otherwise equal totals in favour of the image that is
+     more confident about the name; the constant makes a real name beat a
+     numbered copy of exactly equal value (even at score 0);
    * numbered fallback: `f = max(top_score - suffix_penalty, 0)`.
    Subtracting each item's `f` turns this into a maximum-weight matching
    between items and names in which any item may stay unmatched (unmatched
    = numbered fallback); only cells with a positive gain are allowed.
-4. Split into connected components (items linked by sharing a name) and
-   solve each with the Hungarian algorithm (pure Python), on whichever side
+4. Prune: an item whose best-valued available name is wanted by no other
+   item gets it at once (it reaches its maximum and nobody loses anything);
+   repeat until nothing changes. This leaves only real contests.
+   Split the rest into connected components (items linked by sharing a name)
+   and solve each with the Hungarian algorithm (pure Python), on whichever side
    is smaller: when 1000 images share 5 names, the 5 names are the rows, so
    the cost is `O(5^2 × 1000)`, not `O(1000^3)`. Remaining exact ties are
    settled by path order.
@@ -333,9 +361,16 @@ before `rename`; `rename` re-validates everything.
 
 ### Rename (`apply.py`)
 
-1. Load and validate the plan (format, version, base_dir exists).
-2. For each `planned` item: source exists and `size`/`mtime_ns` still match
-   (otherwise skip: "changed since assess"); target is inside base folder
+1. Load and validate the plan (format, version). The plan's `base_dir` must
+   be the FOLDER argument; a plan made for another folder is refused. The
+   default plan is the newest one in the state folder whose `base_dir`
+   matches, so one `--state-dir` can serve several folders. A plan that was
+   already applied is reported in one line ("already applied"), exit 0.
+2. For each `planned` item: source exists and `size`/`mtime_ns` still match,
+   or the size matches and the SHA-256 is unchanged (a `touch` or a sync tool
+   is not a change); otherwise skip with "changed since assess: run assess
+   again to include it". Images in the folder that the plan doesn't know are
+   counted and mentioned; target is inside base folder
    (reject `..`, absolute paths); targets are unique case-insensitively; a
    target that exists on disk must be another batch member's source, or
    the source itself (a case-only rename such as `Foo.JPG` -> `foo.jpg` on
@@ -347,22 +382,30 @@ before `rename`; `rename` re-validates everything.
 5. Two-phase move so swaps and chains (`a->b`, `b->a`) are safe: every source
    is first renamed to a temporary name in its own folder
    (`.pictonym-tmp-<runid>-<index><ext>`), then each temporary file to its
-   target. Uses `os.rename` (same filesystem). Never overwrites: a target
-   that appeared meanwhile fails that one item and its file goes back to
-   its original name.
-6. Journal: `STATE/journal/rename-<timestamp>.jsonl`. First line is a
-   header (`plan` path, run id, created). Then one line per completed step
-   (`{"step": "tmp"|"final", "from", "to"}`), flushed and fsynced as it
-   happens, plus created folders. A crash leaves a journal that `undo` can
-   use.
+   target. Never overwrites: the final move is a hard link plus unlink where
+   the file system supports it (a link fails if the target exists), with an
+   existence check plus `os.rename` as the fallback. A target that appeared
+   meanwhile fails that one item, and its file goes back to its original name.
+   Ctrl+C is held off for the moment of each move and its journal line; when
+   it arrives, everything moved so far is put back, then exit 130.
+6. Journal: `STATE/journal/rename-<timestamp>.jsonl`. The header (plan path,
+   base folder, run id, command, created) lists every intended move with
+   size and mtime **before** anything moves. Then one line per completed
+   step (`tmp`, `final`, `back`, `mkdir`, `rmdir`), flushed and fsynced as it
+   happens. A crash at any point leaves a journal that `undo` can use.
 
 ### Undo (`apply.py`)
 
-Reads the newest journal without an `.undone` marker (or `--journal`),
-replays it backwards (final -> tmp -> original), skipping files that are no
-longer where the journal says (warning). Removes folders it created if they
-are empty. Writes its own journal, then renames the original to
-`*.jsonl.undone`.
+Reads the newest journal for this folder without an `.undone` marker (or
+`--journal`; undo journals themselves are refused). It works out where each
+file is now (its target, temporary or original name, dropping a duplicate
+hard link left by a crash) and moves it back with the same two-phase method
+as rename. A file whose size or mtime no longer matches was changed or
+replaced by the user: it is skipped with a warning, never moved. Folders it
+created are removed if empty. When every file is back (or skipped because
+the user changed it), the journal is renamed to `*.jsonl.undone`; otherwise
+it stays active and `undo` can be run again. Nothing left to undo is
+reported in one line, exit 0. Undo writes its own journal too.
 
 ### Logging (`logs.py`)
 
@@ -396,7 +439,9 @@ and a footer with the plan path and the command to apply it.
 src/pictonym/
   __init__.py      version
   __main__.py      python -m pictonym
-  cli.py           argparse, config merge, command dispatch, exit codes
+  constants.py     state folder name, exit codes
+  cli.py           argparse, config merge, command dispatch, and the assess
+                   run itself (worker threads, progress, plan writing)
   config.py        Settings dataclass, defaults, TOML config loading
   logs.py          logging setup (file + console)
   scanner.py       find images, fingerprints
