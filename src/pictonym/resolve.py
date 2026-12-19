@@ -387,14 +387,20 @@ def _resolve_folder(
         stems[item.source] = name
 
     # Incumbents keep their names: an image already called by one of its own
-    # candidates keeps it, unless another incumbent claims the same name
-    # (``sunset.jpg`` and ``sunset.png``), in which case the normal rules decide.
+    # candidates keeps it. If several claim one name, the one already called
+    # exactly that (case and all, so it would stay unchanged) keeps it:
+    # ``misty-alpine-lake.jpg`` beats ``Misty-Alpine-Lake.PNG``. If that does
+    # not decide (``sunset.jpg`` and ``sunset.png``), the normal rules do.
     claims: dict[str, list[Item]] = {}
     for item in items:
         key = naming.name_key(PurePosixPath(item.source).stem)
         if _own_folder(item.source) == folder and key in options[item.source]:
             claims.setdefault(key, []).append(item)
-    kept = {key: group[0] for key, group in claims.items() if len(group) == 1}
+    kept = {}
+    for key, group in claims.items():
+        exact = [item for item in group if _unchanged_with(item, folder, options[item.source][key][1])]
+        if len(group) == 1 or len(exact) == 1:
+            kept[key] = group[0] if len(group) == 1 else exact[0]
     for key, item in kept.items():
         give(item, key)
     others = [item for item in items if item.source not in stems]
@@ -426,6 +432,12 @@ def _resolve_folder(
         next_number[memo_key] = number + 1
         stems[item.source] = stem
     return stems
+
+
+def _unchanged_with(item: Item, folder: str, stem: str) -> bool:
+    """Would ``item`` keep exactly its current path if it were called ``stem``?"""
+    name = stem + _extension(item)
+    return (f"{folder}/{name}" if folder else name) == item.source
 
 
 def _assign(

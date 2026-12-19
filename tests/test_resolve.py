@@ -502,3 +502,18 @@ def test_result_does_not_depend_on_item_order(tmp_path):
         random.Random(seed).shuffle(items)
         assert resolve(tmp_path, items) == expected
     assert len({target.casefold() for target in expected.values()}) == len(expected)
+
+
+def test_exact_current_name_wins_between_incumbents(tmp_path):
+    # ACCEPTANCE 4: both files are called "misty-alpine-lake", equally sure of it; only
+    # the first exactly. By total score alone the .PNG would get it (90 + 85 > 90 + 40).
+    items = [
+        make_item(tmp_path, "misty-alpine-lake.jpg", ("misty-alpine-lake", 90), ("foggy-lake", 85)),
+        make_item(tmp_path, "Misty-Alpine-Lake.PNG", ("misty-alpine-lake", 90), ("calm-water", 40)),
+    ]
+    targets = resolve(tmp_path, items)
+    assert targets == {
+        "misty-alpine-lake.jpg": "misty-alpine-lake.jpg",
+        "Misty-Alpine-Lake.PNG": "misty-alpine-lake-2.png",
+    }
+    assert by_source(items)["misty-alpine-lake.jpg"].status == UNCHANGED
