@@ -22,6 +22,12 @@ FILLER_WORDS = frozenset(
     }
 )  # fmt: skip
 
+# Longest word kept. Real words are shorter; this stops one runaway "word" from
+# a model (or a long run of letters) from pushing a file name past the usual
+# 255-byte limit: 6 words x 24 characters plus separators, a numeric suffix and
+# an extension still fit with plenty of room.
+MAX_WORD_CHARS = 24
+
 _NON_WORD = re.compile(r"[^a-z0-9]+")
 
 
@@ -30,18 +36,21 @@ def normalize_words(text: str, max_words: int) -> list[str]:
 
     Accents are folded (``café`` -> ``cafe``), punctuation and separators
     become word breaks. If there are too many words, filler words are removed
-    first and then the list is cut from the end.
+    first and then the list is cut from the end. Each word is cut to
+    ``MAX_WORD_CHARS`` characters.
 
     >>> normalize_words("Misty  Alpine-Lake!", 3)
     ['misty', 'alpine', 'lake']
     >>> normalize_words("a view of the misty lake at dawn", 3)
     ['view', 'misty', 'lake']
+    >>> normalize_words("x" * 300, 3) == ["x" * MAX_WORD_CHARS]
+    True
     """
     if max_words < 1:
         raise ValueError("max_words must be at least 1")
     folded = unicodedata.normalize("NFKD", str(text))
     folded = folded.encode("ascii", "ignore").decode("ascii").lower()
-    words = [w for w in _NON_WORD.split(folded) if w]
+    words = [w[:MAX_WORD_CHARS] for w in _NON_WORD.split(folded) if w]
     if len(words) > max_words:
         kept = [w for w in words if w not in FILLER_WORDS]
         # Never let filler removal empty a name entirely.
