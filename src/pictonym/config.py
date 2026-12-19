@@ -31,8 +31,6 @@ from pictonym.naming import STYLES
 
 log = logging.getLogger(__name__)
 
-STATE_DIR_NAME = ".pictonym"
-
 
 class ConfigError(Exception):
     """The config file or an option value is invalid (a usage error, exit code 2)."""
@@ -196,6 +194,8 @@ def load_config_file(path: Path) -> dict[str, Any]:
             raw = tomllib.load(fh)
     except OSError as exc:
         raise ConfigError(f"cannot read config file {path}: {exc.strerror or exc}") from None
+    except UnicodeDecodeError:
+        raise ConfigError(f"config file {path} is not UTF-8 text") from None
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"config file {path} is not valid TOML: {exc}") from None
     values: dict[str, Any] = {}
@@ -216,11 +216,21 @@ def load_config_file(path: Path) -> dict[str, Any]:
 
 
 def load_config(explicit_path: Path | None, environ: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """Load ``--config PATH`` (must exist) or the default config file (may be missing)."""
+    """Load ``--config PATH`` (must exist) or the default config file (may be missing).
+
+    Only ``assess`` reads a config file. Raises :class:`ConfigError` for any
+    problem, including a config folder that cannot be read.
+    """
     if explicit_path is not None:
         return load_config_file(explicit_path)
     path = default_config_path(environ)
-    if path.is_file():
+    try:
+        exists = path.is_file()
+    except OSError as exc:  # e.g. a config folder without read permission
+        raise ConfigError(
+            f"cannot read config file {path}: {exc.strerror or exc} (use --config PATH for another file)"
+        ) from None
+    if exists:
         return load_config_file(path)
     log.debug("no config file at %s", path)
     return {}

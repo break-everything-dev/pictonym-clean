@@ -111,3 +111,17 @@ def test_fingerprint(tmp_path):
 def test_fingerprint_unreadable_raises(tmp_path):
     with pytest.raises(OSError):
         fingerprint(tmp_path / "missing.jpg")
+
+
+def test_quiet_scan_logs_nothing_above_debug(tmp_path, caplog):
+    touch(tmp_path / "a.jpg")
+    with caplog.at_level(logging.INFO, logger="pictonym"):
+        assert names(scan(tmp_path, quiet=True)) == ["a.jpg"]
+        assert names(scan(tmp_path)) == ["a.jpg"]  # the same scan, reported this time
+    assert sum(r.getMessage().startswith("Found") for r in caplog.records) == 1
+
+
+def test_empty_scan_leaves_the_message_to_the_caller(tmp_path, caplog):
+    with caplog.at_level(logging.INFO, logger="pictonym"):
+        assert scan(tmp_path) == []
+    assert caplog.records == []

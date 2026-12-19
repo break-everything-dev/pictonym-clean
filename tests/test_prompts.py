@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
-from pictonym.prompts import PromptError, answer_schema, build_prompts, category_block, load_template
+from pictonym.prompts import (
+    PromptError,
+    answer_schema,
+    build_prompts,
+    category_block,
+    check_prompt_dir,
+    load_template,
+)
 
 
 def test_built_in_prompts_render_without_leftover_placeholders():
@@ -101,3 +110,23 @@ def test_stray_dollar_sign_is_explained(tmp_path):
     (tmp_path / "system.txt").write_text("Costs $5.")
     with pytest.raises(PromptError, match=r"\$\$"):
         build_prompts(candidates=3, max_words=3, prompt_dir=tmp_path)
+
+
+def test_check_prompt_dir(tmp_path, caplog):
+    with pytest.raises(PromptError, match="prompt folder not found"):
+        check_prompt_dir(tmp_path / "missing")
+    (tmp_path / "naming.txt").write_text("x")
+    (tmp_path / "sytem.txt").write_text("x")
+    (tmp_path / "notes.md").write_text("x")
+    with caplog.at_level(logging.INFO, logger="pictonym"):
+        check_prompt_dir(tmp_path)
+    assert "sytem.txt is not used" in caplog.text and "did you mean system.txt?" in caplog.text
+    assert "notes.md" not in caplog.text
+    assert f"Using naming.txt from {tmp_path}" in caplog.text
+
+
+def test_empty_prompt_dir_warns(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING, logger="pictonym"):
+        prompts = build_prompts(candidates=3, max_words=3, prompt_dir=tmp_path)
+    assert "neither system.txt nor naming.txt" in caplog.text
+    assert prompts.prompt_hash == build_prompts(candidates=3, max_words=3).prompt_hash

@@ -23,6 +23,7 @@ prompt never reuses answers given to a different prompt.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import logging
@@ -69,6 +70,30 @@ class Prompts:
     schema: dict[str, Any]
     prompt_hash: str
     with_category: bool
+
+
+def check_prompt_dir(prompt_dir: Path) -> None:
+    """Check a ``--prompt-dir`` folder and say which built-in prompts it replaces.
+
+    Raises :class:`PromptError` if the folder does not exist. Warns about
+    other ``.txt`` files in it, which are probably misspelt.
+    """
+    known = (SYSTEM_FILE, NAMING_FILE)
+    try:
+        if not prompt_dir.is_dir():
+            raise PromptError(f"prompt folder not found: {prompt_dir}")
+        replaced = [name for name in known if (prompt_dir / name).is_file()]
+        others = sorted(path.name for path in prompt_dir.glob("*.txt") if path.name not in known)
+    except OSError as exc:
+        raise PromptError(f"cannot read prompt folder {prompt_dir}: {exc.strerror or exc}") from None
+    for name in others:
+        close = difflib.get_close_matches(name, known, n=1)
+        hint = f"; did you mean {close[0]}?" if close else ""
+        log.warning("prompt folder %s: %s is not used (only %s and %s are)%s", prompt_dir, name, *known, hint)
+    if replaced:
+        log.info("Using %s from %s instead of the built-in prompt", " and ".join(replaced), prompt_dir)
+    else:
+        log.warning("prompt folder %s has neither %s nor %s; using the built-in prompts", prompt_dir, *known)
 
 
 def load_template(filename: str, prompt_dir: Path | None = None) -> tuple[str, str]:
@@ -172,6 +197,8 @@ def build_prompts(
     prompt_dir: Path | None = None,
 ) -> Prompts:
     """Render both templates and compute the schema and ``prompt_hash``."""
+    if prompt_dir is not None:
+        check_prompt_dir(prompt_dir)
     block = category_block(organize, existing_folders or [], allow_new_folders)
     values = {
         "candidates": candidates,

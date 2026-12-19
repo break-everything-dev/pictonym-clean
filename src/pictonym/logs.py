@@ -1,6 +1,7 @@
 """Logging setup: one detailed log file per run plus short messages on the console.
 
-* File: ``STATE/logs/<YYYYMMDD-HHMMSS>-<command>.log`` at DEBUG level, each
+* File: ``STATE/logs/<YYYYMMDD-HHMMSS>-<command>.log`` (``-2``, ``-3``... for
+  more runs in the same second) at DEBUG level, each
   line ``2026-12-19T10:15:00.123+00:00 LEVEL logger: message`` (local time
   with UTC offset and milliseconds).
 * Console: stderr at INFO (DEBUG with ``-v``, WARNING with ``-q``). Warnings
@@ -87,7 +88,12 @@ def setup_logging(
     setup_console(verbose, quiet)
     log_dir = state_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / f"{timestamp or run_timestamp()}-{command}.log"
+    stem = f"{timestamp or run_timestamp()}-{command}"
+    log_path = log_dir / f"{stem}.log"
+    number = 2
+    while log_path.exists():  # a second run in the same second gets its own file
+        log_path = log_dir / f"{stem}-{number}.log"
+        number += 1
     # backslashreplace: a file name that is not valid UTF-8 must not break logging.
     file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8", errors="backslashreplace")
     file_handler.setLevel(logging.DEBUG)

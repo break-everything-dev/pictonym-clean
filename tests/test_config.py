@@ -164,3 +164,19 @@ def test_for_log_holds_only_plain_values():
     assert logged["api_key_env"] == "ANTHROPIC_API_KEY"
     assert logged["folder"] == "/home/user/Pictures"
     assert isinstance(Settings(command="undo", **BASE).for_log()["state_dir"], str)
+
+
+def test_config_that_is_not_utf8(tmp_path):
+    path = tmp_path / "c.toml"
+    path.write_bytes(b'model = "caf\xe9"\n')
+    with pytest.raises(ConfigError, match="not UTF-8"):
+        load_config_file(path)
+
+
+def test_unreadable_default_config_folder(tmp_path, monkeypatch):
+    def refuse(path: Path) -> bool:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "is_file", refuse)
+    with pytest.raises(ConfigError, match="cannot read config file .*Permission denied"):
+        load_config(None, environ={"XDG_CONFIG_HOME": str(tmp_path)})

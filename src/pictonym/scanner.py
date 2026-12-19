@@ -22,6 +22,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from pictonym.constants import STATE_DIR_NAME
+
 log = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = frozenset(
@@ -41,7 +43,6 @@ IMAGE_EXTENSIONS = frozenset(
         ".heif",
     }
 )
-STATE_DIR_NAME = ".pictonym"
 _CHUNK = 1024 * 1024
 
 
@@ -71,13 +72,20 @@ def _is_hidden(name: str) -> bool:
     return name.startswith(".")
 
 
-def scan(base_dir: Path, *, recursive: bool = False, state_dir: Path | None = None) -> list[ImageFile]:
+def scan(
+    base_dir: Path, *, recursive: bool = False, state_dir: Path | None = None, quiet: bool = False
+) -> list[ImageFile]:
     """List the images under ``base_dir``, sorted by relative path.
 
-    Logs how many files were skipped and why. Files whose names are not valid
-    UTF-8 are skipped with a warning per folder, because their names could
-    not be written to the plan or the log.
+    Logs how many images were found and how many files were skipped and why
+    (nothing when none were found: the caller says that better). Files whose
+    names are not valid UTF-8 are skipped with a warning per folder, because
+    their names could not be written to the plan or the log. ``quiet`` keeps
+    all of this at debug level, for a second look such as "are there images
+    in subfolders?".
     """
+    report = log.debug if quiet else log.info
+    warn = log.debug if quiet else log.warning
     base_dir = base_dir.resolve()
     skip_dir = state_dir.resolve() if state_dir is not None else None
     found: list[ImageFile] = []
@@ -103,14 +111,14 @@ def scan(base_dir: Path, *, recursive: bool = False, state_dir: Path | None = No
                 continue
             found.append(ImageFile(path=path, relpath=relpath))
         if not_utf8:
-            log.warning(
+            warn(
                 "skipping %d image(s) in %s whose names are not valid UTF-8; rename them to include them",
                 not_utf8,
                 printable(str(current)),
             )
     found.sort(key=lambda f: f.relpath)
     details = ", ".join(f"{count} {reason}" for reason, count in skipped.items() if count)
-    log.info(
+    (report if found else log.debug)(
         "Found %d image(s) in %s%s",
         len(found),
         printable(str(base_dir)),

@@ -19,6 +19,7 @@ from PIL import Image
 from pictonym import __version__, apply, cli
 from pictonym.backends.base import BackendError
 from pictonym.config import Settings
+from pictonym.constants import EXIT_ERROR, EXIT_OK, EXIT_PARTIAL, EXIT_USAGE
 from pictonym.plan import FAILED, PLANNED, load_plan
 
 PALETTE = {
@@ -40,9 +41,13 @@ ANSWERS = {
 class StubBackend:
     """Answers from ANSWERS by the colour at the centre of the image it receives."""
 
-    name = "stub"
-
-    def __init__(self, fail: dict[int, BaseException] | None = None, check_error: BackendError | None = None):
+    def __init__(
+        self,
+        fail: dict[int, BaseException] | None = None,
+        check_error: BackendError | None = None,
+        name: str = "stub",
+    ):
+        self.name = name
         self.fail = fail or {}  # call number (1-based) -> exception to raise
         self.check_error = check_error
         self.seen: list[dict] = []
@@ -145,7 +150,7 @@ def test_assess_end_to_end(folder, caplog):
     with caplog.at_level(logging.INFO, logger="pictonym"):
         code = cli.run_assess(settings_for(folder), stub, out=out)
 
-    assert code == cli.EXIT_SOME_FAILED  # broken.jpg failed
+    assert code == EXIT_PARTIAL  # broken.jpg failed
     assert snapshot(folder) == before  # assess never touches the images
 
     # what the model saw: JPEGs, downscaled, transparency on grey, first GIF frame
@@ -227,7 +232,7 @@ def test_identical_files_cost_one_model_call_and_get_distinct_names(tmp_path):
     for copy in ("download (1).png", "download (2).png"):
         (folder / copy).write_bytes((folder / "download.png").read_bytes())
     stub = StubBackend()
-    assert cli.run_assess(settings_for(folder), stub, out=io.StringIO()) == cli.EXIT_OK
+    assert cli.run_assess(settings_for(folder), stub, out=io.StringIO()) == EXIT_OK
     assert len(stub.seen) == 1
     targets = [item.target for item in load_plan(plans(folder)[0]).items]
     assert len(set(targets)) == 3
@@ -245,14 +250,14 @@ def test_workers_give_the_same_plan(tmp_path):
 
 def test_check_failure_stops_before_any_image(folder):
     stub = StubBackend(check_error=BackendError("cannot reach Ollama", fatal=True))
-    assert cli.run_assess(settings_for(folder), stub, out=io.StringIO()) == cli.EXIT_ERROR
+    assert cli.run_assess(settings_for(folder), stub, out=io.StringIO()) == EXIT_ERROR
     assert stub.seen == [] and plans(folder) == []
 
 
 def test_fatal_error_mid_run_keeps_cache_and_writes_no_plan(folder, caplog):
     stub = StubBackend(fail={2: BackendError("key rejected", status=401, fatal=True)})
     with caplog.at_level(logging.INFO, logger="pictonym"):
-        assert cli.run_assess(settings_for(folder), stub, out=io.StringIO()) == cli.EXIT_ERROR
+        assert cli.run_assess(settings_for(folder), stub, out=io.StringIO()) == EXIT_ERROR
     assert plans(folder) == []
     assert len((folder / ".pictonym" / "cache.jsonl").read_text().splitlines()) == 1
     assert "run the same command again" in caplog.text
@@ -265,7 +270,7 @@ def test_too_many_backend_failures_in_a_row_stop_the_run(tmp_path, caplog):
         Image.new("RGB", (20, 20), (number * 30, 10, 10)).save(folder / f"img{number}.png")
     stub = StubBackend(fail={n: BackendError("answered 500", status=500) for n in range(1, 8)})
     with caplog.at_level(logging.INFO, logger="pictonym"):
-        assert cli.run_assess(settings_for(folder), stub, out=io.StringIO()) == cli.EXIT_ERROR
+        assert cli.run_assess(settings_for(folder), stub, out=io.StringIO()) == EXIT_ERROR
     assert len(stub.seen) == 5
     assert "5 images in a row failed" in caplog.text
     assert plans(folder) == []
@@ -275,13 +280,18 @@ def test_empty_folder_and_images_only_in_subfolders(tmp_path, caplog):
     empty = tmp_path / "empty"
     empty.mkdir()
     with caplog.at_level(logging.INFO, logger="pictonym"):
-        assert cli.run_assess(settings_for(empty), StubBackend(), out=io.StringIO()) == cli.EXIT_OK
-    assert "No images found" in caplog.text
+        assert cli.run_assess(settings_for(empty), StubBackend(), out=io.StringIO()) == EXIT_OK
+    messages = [r.getMessage() for r in caplog.records]
+    assert sum("No images found" in m for m in messages) == 1
+    assert not any(m.startswith("Found") for m in messages)
     make_folder(tmp_path / "nested" / "old")
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="pictonym"):
         assert cli.run_assess(settings_for(tmp_path / "nested"), StubBackend(), out=io.StringIO()) == 0
-    assert "add --recursive" in caplog.text
+    messages = [r.getMessage() for r in caplog.records]
+    assert [m for m in messages if "image" in m] == [
+        f"No images in {(tmp_path / 'nested').resolve()} itself, but 5 in its subfolders: add --recursive"
+    ]
     assert plans(empty) == [] and plans(tmp_path / "nested") == []
 
 
@@ -317,9 +327,7 @@ def test_bad_prompt_template_stops_before_the_backend(folder, tmp_path):
     prompt_dir.mkdir()
     (prompt_dir / "naming.txt").write_text("at most $max_word words")
     stub = StubBackend(check_error=AssertionError("check must not be called"))
-    assert (
-        cli.run_assess(settings_for(folder, prompt_dir=prompt_dir), stub, out=io.StringIO()) == cli.EXIT_USAGE
-    )
+    assert cli.run_assess(settings_for(folder, prompt_dir=prompt_dir), stub, out=io.StringIO()) == EXIT_USAGE
 
 
 def test_custom_plan_path_is_in_the_rename_command(folder, tmp_path):
@@ -328,6 +336,34 @@ def test_custom_plan_path_is_in_the_rename_command(folder, tmp_path):
     cli.run_assess(settings_for(folder, plan=plan_path), StubBackend(), out=out)
     assert plan_path.exists()
     assert f"--plan '{plan_path}'" in out.getvalue()
+
+
+def test_rename_command_in_footer_is_copy_paste_correct(folder, tmp_path):
+    state = tmp_path / "state dir"
+    plan_path = state / "plans" / "mine.json"  # in the plans folder, but not a name rename looks for
+    out = io.StringIO()
+    cli.run_assess(settings_for(folder, state_dir=state, plan=plan_path), StubBackend(), out=out)
+    command = [
+        line.strip() for line in out.getvalue().splitlines() if line.strip().startswith("pictonym rename")
+    ]
+    assert command == [f"pictonym rename {folder} --state-dir '{state}' --plan '{plan_path}'"]
+    out = io.StringIO()
+    cli.run_assess(settings_for(folder), StubBackend(), out=out)
+    assert f"  pictonym rename {folder}\n" in out.getvalue() + "\n"
+
+
+def test_ollama_model_names_share_cached_answers(folder):
+    cli.run_assess(settings_for(folder, model="m"), StubBackend(name="ollama"), out=io.StringIO())
+    stub = StubBackend(name="ollama")
+    cli.run_assess(settings_for(folder, model="m:latest"), stub, out=io.StringIO())
+    assert stub.seen == []
+
+
+def test_missing_prompt_dir_is_a_usage_error_even_for_an_empty_folder(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    settings = settings_for(empty, prompt_dir=tmp_path / "no-such-prompts")
+    assert cli.run_assess(settings, StubBackend(), out=io.StringIO()) == EXIT_USAGE
 
 
 # --------------------------------------------------------------------------- main
@@ -351,6 +387,66 @@ def test_main_assess_writes_log_and_table(folder, use_stub, capsys):
     assert all(re.fullmatch(line_format, line) for line in lines if line[:2] == "20")
     text = "\n".join(lines)
     assert "settings:" in text and "raw answer" in text  # settings and raw answers are logged at DEBUG
+
+
+def test_main_tells_the_user_it_is_waiting_for_the_model(folder, use_stub, capsys):
+    use_stub(StubBackend())
+    cli.main(["assess", str(folder), "--model", "m"])
+    err = capsys.readouterr().err
+    assert err.index("Waiting for stub/m") < err.index("[1/5]")
+
+
+def test_runs_in_the_same_second_get_their_own_logs(folder, use_stub, monkeypatch):
+    use_stub(StubBackend())
+    monkeypatch.setattr(cli, "run_timestamp", lambda: "20261219-101500")
+    cli.main(["assess", str(folder), "--model", "m", "-q"])
+    cli.main(["assess", str(folder), "--model", "m", "-q"])
+    logs = sorted(p.name for p in (folder / ".pictonym" / "logs").iterdir())
+    assert logs == ["20261219-101500-assess-2.log", "20261219-101500-assess.log"]
+
+
+def test_broken_config_does_not_block_rename_or_undo(folder, monkeypatch, capsys):
+    config_home = folder / "cfg"
+    (config_home / "pictonym").mkdir(parents=True)
+    (config_home / "pictonym" / "config.toml").write_text("model = \n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    monkeypatch.setattr(cli.apply, "run_rename", lambda *a, **k: 0)
+    monkeypatch.setattr(cli.apply, "run_undo", lambda *a, **k: 0)
+    assert cli.main(["rename", str(folder), "--yes"]) == 0
+    assert cli.main(["undo", str(folder), "--yes", "--config", str(folder / "missing.toml")]) == 0
+    assert cli.main(["assess", str(folder), "--model", "m"]) == EXIT_USAGE
+    assert "not valid TOML" in capsys.readouterr().err
+
+
+def test_unreadable_config_folder_is_a_clear_error(folder, monkeypatch, capsys):
+    real_is_file = Path.is_file
+
+    def is_file(path: Path) -> bool:
+        if path.name == "config.toml":
+            raise PermissionError(13, "Permission denied")
+        return real_is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    assert cli.main(["assess", str(folder), "--model", "m"]) == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "cannot read config file" in err and "Permission denied" in err and "unexpected" not in err
+
+
+def test_prompt_dir_typos_are_reported(folder, use_stub, tmp_path, capsys):
+    use_stub(StubBackend())
+    prompt_dir = tmp_path / "prompts"
+    prompt_dir.mkdir()
+    (prompt_dir / "namming.txt").write_text("unused")
+    (prompt_dir / "system.txt").write_text("Name image files. Answer with JSON only.")
+    cli.main(["assess", str(folder), "--model", "m", "--prompt-dir", str(prompt_dir)])
+    err = capsys.readouterr().err
+    assert "namming.txt is not used" in err and "did you mean naming.txt?" in err
+    assert f"Using system.txt from {prompt_dir}" in err
+    assert (
+        cli.main(["assess", str(folder), "--model", "m", "--prompt-dir", str(tmp_path / "nope")])
+        == EXIT_USAGE
+    )
+    assert "prompt folder not found" in capsys.readouterr().err
 
 
 def test_main_quiet_hides_progress(folder, use_stub, capsys):

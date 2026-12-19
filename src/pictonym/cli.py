@@ -23,12 +23,12 @@ from pathlib import Path
 from typing import IO, Any
 
 from pictonym import __version__, apply, naming, table
-from pictonym.analysis import AssessFailed, Assessment, Assessor
-from pictonym.backends import BACKENDS, Backend, BackendError, create_backend
+from pictonym.analysis import AssessFailed, Assessment, Assessor, existing_folder_for
+from pictonym.backends import BACKENDS, Backend, BackendError, create_backend, model_key
+from pictonym.backends.base import clean_text
 from pictonym.backends.ollama import OllamaBackend
 from pictonym.cache import CACHE_FILE_NAME, AnswerCache
 from pictonym.config import (
-    STATE_DIR_NAME,
     ConfigError,
     MissingModelError,
     Settings,
@@ -37,6 +37,14 @@ from pictonym.config import (
     default_config_path,
     load_config,
 )
+from pictonym.constants import (
+    EXIT_ERROR,
+    EXIT_INTERRUPTED,
+    EXIT_OK,
+    EXIT_PARTIAL,
+    EXIT_USAGE,
+    STATE_DIR_NAME,
+)
 from pictonym.logs import iso_now, run_timestamp, setup_logging, shutdown_logging
 from pictonym.plan import FAILED, PLANNED, UNCHANGED, Item, Plan, save_plan
 from pictonym.prompts import PromptError, build_prompts
@@ -44,12 +52,6 @@ from pictonym.resolve import resolve_targets
 from pictonym.scanner import ImageFile, fingerprint, list_subfolders, scan
 
 log = logging.getLogger(__name__)
-
-EXIT_OK = 0
-EXIT_ERROR = 1
-EXIT_USAGE = 2
-EXIT_SOME_FAILED = 3
-EXIT_INTERRUPTED = 130
 
 # This many images failing in a row with backend errors means the backend is broken: stop.
 MAX_BACKEND_FAILURES_IN_A_ROW = 5
@@ -380,10 +382,15 @@ def _run_command(
 ) -> int:
     """Load settings and run one command, turning errors into exit codes."""
     command = args.command
+    api_key: str | None = None
     log.debug("pictonym %s: %s %s", __version__, command, folder)
     try:
         try:
-            config_values = load_config(args.config)
+            # Only assess has options a config file can set; rename and undo never read it,
+            # so a broken config file cannot block them.
+            config_values = load_config(args.config) if command == "assess" else {}
+            if command != "assess" and args.config is not None:
+                log.debug("%s does not use a config file; ignoring --config", command)
             cli_values = {key: value for key, value in vars(args).items() if key != "command"}
             cli_values.update(folder=folder, state_dir=state_dir)
             settings = build_settings(command, cli_values, config_values)
@@ -418,8 +425,9 @@ def _run_command(
         log.warning("%s", _interrupted_message(command, folder))
         return EXIT_INTERRUPTED
     except Exception as exc:  # last resort: a short message instead of a traceback
+        # The traceback goes to the log file only; the key is removed from the message just in case.
         log.debug("unexpected error", exc_info=True)
-        log.error("unexpected error: %s (details in %s)", exc, log_path)
+        log.error("unexpected error: %s (details in %s)", clean_text(str(exc), (api_key,)), log_path)
         return EXIT_ERROR
 
 
@@ -470,10 +478,7 @@ def run_assess(
         log.warning("--no-new-folders only matters with --organize; ignoring it")
     _warn_about_leftovers(base_dir)
 
-    files = scan(base_dir, recursive=settings.recursive, state_dir=state_dir)
-    if not files:
-        return _no_images(base_dir, settings)
-
+    # Prompts first: a broken --prompt-dir is a usage error, whatever the folder holds.
     existing = list_subfolders(base_dir, state_dir) if settings.organize else []
     try:
         prompts = build_prompts(
@@ -489,6 +494,10 @@ def run_assess(
         return EXIT_USAGE
     if settings.organize and not prompts.with_category:
         log.warning("--no-new-folders: %s has no subfolders to sort into, so no image will move", base_dir)
+
+    files = scan(base_dir, recursive=settings.recursive, state_dir=state_dir)
+    if not files:
+        return _no_images(base_dir, settings)
 
     try:
         backend.check()
@@ -507,7 +516,7 @@ def run_assess(
     with AnswerCache(state_dir / CACHE_FILE_NAME) as cache:
         assessor = Assessor(
             backend,
-            model=settings.model or "",
+            model=model_key(backend.name, settings.model or ""),  # Ollama: "m" and "m:latest" share answers
             prompts=prompts,
             cache=cache,
             max_side=settings.max_side,
@@ -525,7 +534,11 @@ def run_assess(
             return EXIT_ERROR
 
     for item in items:
-        item.category = _existing_spelling(item.category, existing) if settings.organize else None
+        if settings.organize:
+            # The model's "nature-shots" means an existing "Nature Shots": use its real name.
+            item.category = existing_folder_for(item.category, existing) or item.category
+        else:
+            item.category = None
     resolve_targets(
         items,
         base_dir,
@@ -563,7 +576,7 @@ def run_assess(
         cache_hits,
         log_path or state_dir / "logs",
     )
-    return EXIT_SOME_FAILED if counts[FAILED] else EXIT_OK
+    return EXIT_PARTIAL if counts[FAILED] else EXIT_OK
 
 
 def _warn_about_leftovers(base_dir: Path) -> None:
@@ -582,7 +595,7 @@ def _warn_about_leftovers(base_dir: Path) -> None:
 def _no_images(base_dir: Path, settings: Settings) -> int:
     """Explain an empty result (exit 0, no plan) and suggest --recursive if it would help."""
     if not settings.recursive:
-        deeper = scan(base_dir, recursive=True, state_dir=settings.state_dir)
+        deeper = scan(base_dir, recursive=True, state_dir=settings.state_dir, quiet=True)
         if deeper:
             log.warning(
                 "No images in %s itself, but %d in its subfolders: add --recursive", base_dir, len(deeper)
@@ -716,20 +729,6 @@ def _duration(seconds: float) -> str:
     return f"{hours}h {minutes:02d}m"
 
 
-def _existing_spelling(category: str | None, existing: list[str]) -> str | None:
-    """Use an existing folder's real name when the model's category means that folder.
-
-    For example ``nature-shots`` (kebab style) becomes an existing ``Nature Shots``.
-    """
-    if not category:
-        return None
-    words = naming.normalize_words(category, 2)
-    for folder in existing:
-        if naming.normalize_words(folder, 2) == words:
-            return folder
-    return category
-
-
 def _new_plan_path(state_dir: Path, timestamp: str) -> Path:
     """``STATE/plans/plan-<timestamp>.json``, with ``-2``, ``-3``... if that name is taken."""
     plans = state_dir / "plans"
@@ -759,17 +758,24 @@ def _plan_settings(settings: Settings, backend: Backend, prompt_hash: str) -> di
 
 
 def _footer(items: list[Item], plan_path: Path, settings: Settings) -> str:
-    """The plan path and the exact command that applies this plan."""
+    """The plan path and the exact command that applies this plan, ready to copy and paste.
+
+    ``--state-dir`` is added when it is not the default, and ``--plan`` when
+    the plan was written somewhere ``rename`` would not look by itself.
+    """
     folder = settings.folder.resolve()
+    state_dir = settings.state_dir.expanduser().resolve()
     command = ["pictonym", "rename", str(folder)]
-    if settings.state_dir.resolve() != folder / STATE_DIR_NAME:
-        command += ["--state-dir", str(settings.state_dir)]
-    if plan_path.parent != (settings.state_dir / "plans").resolve():
+    if state_dir != folder / STATE_DIR_NAME:
+        command += ["--state-dir", str(state_dir)]
+    if settings.plan is not None:
         command += ["--plan", str(plan_path)]
     to_rename = sum(1 for item in items if item.status == PLANNED)
     lines = ["", f"Plan: {plan_path}"]
     if to_rename:
-        lines.append(f"{to_rename} file(s) to rename. Review the table (or edit the plan), then run:")
+        lines.append(
+            f"{to_rename} file(s) to rename. Review the table (or edit the plan), then apply it with:"
+        )
         lines.append("  " + shlex.join(command))
     else:
         lines.append("Nothing to rename.")
