@@ -40,7 +40,7 @@ where = ["src"]
 pictonym = ["prompts/*.txt"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "src"]
 addopts = "--doctest-modules --import-mode=importlib"
 
 [tool.ruff]
