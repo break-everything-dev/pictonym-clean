@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -75,25 +76,41 @@ class Assessment:
 
 
 def extract_json_object(text: str) -> dict[str, Any]:
-    """Return the first complete JSON object in ``text``; raise :class:`ParseError` if there is none."""
+    """Return the answer object in ``text``; raise :class:`ParseError` if there is none.
+
+    Every complete ``{...}`` in the text is tried in order. The first object
+    that has a ``candidates`` key wins; failing that, the first object at
+    all (so the error message can say what is missing). A stray ``{`` in
+    prose before or after the answer does no harm.
+    """
     text = _THINK_BLOCK.sub("", text)
     text = _FENCE.sub("", text)
+    first_object: dict[str, Any] | None = None
+    cut_off = False
     start = text.find("{")
-    if start == -1:
-        raise ParseError("no JSON object in the answer")
     while start != -1:
         end = _matching_brace(text, start)
-        if end is None:
-            raise ParseError("the JSON object in the answer is incomplete (cut off?)")
+        if end is None:  # a stray "{", or an answer that was cut off
+            cut_off = True
+            start = text.find("{", start + 1)
+            continue
         try:
             data = json.loads(text[start : end + 1])
-        except json.JSONDecodeError as exc:
-            log.debug("skipping invalid JSON object: %s", exc)
-        else:
-            if isinstance(data, dict):
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            if "candidates" in data:
                 return data
-        start = text.find("{", end + 1)
-    raise ParseError("no valid JSON object in the answer")
+            if first_object is None:
+                first_object = data
+            start = text.find("{", end + 1)  # skip the objects nested inside this one
+        else:
+            start = text.find("{", start + 1)
+    if first_object is not None:
+        return first_object
+    if cut_off:
+        raise ParseError("the JSON object in the answer is incomplete (cut off?)")
+    raise ParseError("no JSON object in the answer")
 
 
 def _matching_brace(text: str, start: int) -> int | None:
@@ -144,6 +161,41 @@ def _clean_text(value: Any, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
 
+def category_words(value: Any) -> list[str]:
+    """A category as at most two normalised words; ``[]`` for none (``"none"``, empty, not text).
+
+    The one place where categories (and folder names they are compared
+    with) are normalised.
+    """
+    if not isinstance(value, str):
+        return []
+    words = naming.normalize_words(value, CATEGORY_WORDS)
+    return [] if " ".join(words) in NO_CATEGORY else words
+
+
+def styled_category(value: Any, style: str) -> str | None:
+    """A category rendered in ``style`` (``nature-shots``), or None."""
+    words = category_words(value)
+    return naming.render(words, style) if words else None
+
+
+def existing_folder_for(category: str | None, folders: list[str]) -> str | None:
+    """The existing folder a category means, by its real name, or None.
+
+    >>> existing_folder_for("nature-shots", ["City", "Nature Shots"])
+    'Nature Shots'
+    """
+    words = category_words(category)
+    if not words:
+        return None
+    return next((folder for folder in folders if category_words(folder) == words), None)
+
+
+def _same_words_key(words: list[str]) -> str:
+    """Names with the same words in any order count as one name (``red oval`` = ``oval red``)."""
+    return naming.name_key(" ".join(sorted(words)))
+
+
 def validate_answer(
     data: Any, *, candidates: int, max_words: int, with_category: bool = False
 ) -> dict[str, Any]:
@@ -151,20 +203,21 @@ def validate_answer(
 
     Result shape: ``{"description": str, "candidates": [{"name", "score",
     "rationale"}], "category": str | None}`` with names as lowercase words
-    joined by single spaces.
+    joined by single spaces. Names that are not text are dropped; names with
+    the same words (in any order) are merged, keeping the higher score.
     """
     if not isinstance(data, dict):
         raise ParseError("the answer is not a JSON object")
     raw_candidates = data.get("candidates")
     if not isinstance(raw_candidates, list):
         raise ParseError('the answer has no "candidates" list')
-    best: dict[str, dict[str, Any]] = {}  # name key -> candidate
+    best: dict[str, dict[str, Any]] = {}  # same-words key -> candidate
     for entry in raw_candidates:
         if isinstance(entry, str):  # a bare name instead of an object
             entry = {"name": entry}
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
             continue
-        words = naming.normalize_words(str(entry.get("name") or ""), max_words)
+        words = naming.normalize_words(entry["name"], max_words)
         if not words:
             continue
         name = " ".join(words)
@@ -177,21 +230,17 @@ def validate_answer(
             "score": score,
             "rationale": _clean_text(entry.get("rationale"), MAX_RATIONALE),
         }
-        key = naming.name_key(name)
+        key = _same_words_key(words)
         if key not in best or score > best[key]["score"]:
             best[key] = candidate
     if not best:
         raise ParseError("the answer has no usable names")
     ranked = sorted(best.values(), key=lambda c: -c["score"])[:candidates]  # stable: model order on ties
-    category = None
-    if with_category and isinstance(data.get("category"), str):
-        category = " ".join(naming.normalize_words(data["category"], CATEGORY_WORDS)) or None
-        if category in NO_CATEGORY:
-            category = None
+    category = " ".join(category_words(data.get("category"))) if with_category else ""
     return {
         "description": _clean_text(data.get("description"), MAX_DESCRIPTION),
         "candidates": ranked,
-        "category": category,
+        "category": category or None,
     }
 
 
@@ -212,12 +261,10 @@ def styled_assessment(result: dict[str, Any], *, max_words: int, style: str) -> 
         )
         for c in result["candidates"]
     ]
-    category = result.get("category")
-    styled_category = naming.clean_name(category, CATEGORY_WORDS, style) if category else None
     return Assessment(
         description=result["description"],
         candidates=candidates,
-        category=styled_category or None,
+        category=styled_category(result.get("category"), style),
         raw=result,
     )
 
@@ -254,6 +301,8 @@ class Assessor:
         self.temperature = temperature
         self.use_cache = use_cache
         self.max_tokens = max_tokens
+        self._lock = threading.Lock()
+        self._model_called = False
 
     def _parse(self, text: str) -> dict[str, Any]:
         return parse_answer(
@@ -342,6 +391,15 @@ class Assessor:
 
     def _generate(self, request: VisionRequest, label: str) -> str:
         """One backend call. Non-fatal backend errors become :class:`AssessFailed`."""
+        with self._lock:
+            first_call, self._model_called = not self._model_called, True
+        if first_call:
+            # A local model may need a minute to load before it answers; say so rather than look stuck.
+            log.info(
+                "Waiting for %s/%s; the first answer can take a minute while the model loads.",
+                self.backend.name,
+                self.model,
+            )
         started = time.monotonic()
         try:
             text = self.backend.generate(request)
@@ -356,5 +414,5 @@ class Assessor:
             self.model,
             time.monotonic() - started,
         )
-        log.debug("%s: raw answer: %s", label, text)
+        log.debug("%s: raw answer: %s", label, json.dumps(text, ensure_ascii=False))  # one line
         return text

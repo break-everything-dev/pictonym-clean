@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -13,9 +14,12 @@ from pictonym.analysis import (
     AssessFailed,
     Assessor,
     ParseError,
+    category_words,
+    existing_folder_for,
     extract_json_object,
     parse_answer,
     styled_assessment,
+    styled_category,
     validate_answer,
 )
 from pictonym.backends.base import BackendError
@@ -55,12 +59,30 @@ def test_extract_skips_an_invalid_object():
     assert extract_json_object('{oops} then {"a": 3}') == {"a": 3}
 
 
+def test_extract_prefers_the_object_with_candidates():
+    text = 'Plan: {"step": 1}\nAnswer: {"candidates": ["red fox"]}'
+    assert extract_json_object(text) == {"candidates": ["red fox"]}
+    assert extract_json_object('{"step": 1} {"step": 2}') == {"step": 1}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'I see { a fox. {"candidates": ["red fox"]}',
+        '{"candidates": ["red fox"]} and one more { for luck',
+        'Use {braces} like this: {"candidates": ["red fox"]}',
+    ],
+)
+def test_stray_braces_in_prose_do_no_harm(text):
+    assert extract_json_object(text) == {"candidates": ["red fox"]}
+
+
 @pytest.mark.parametrize(
     ("text", "message"),
     [
         ("I see a lake.", "no JSON"),
         ('{"a": [1, 2', "incomplete"),
-        ("{nope}", "no valid JSON"),
+        ("{nope}", "no JSON object"),
         ("", "no JSON"),
     ],
 )
@@ -126,6 +148,42 @@ def test_names_are_normalised_and_bad_ones_dropped():
     }
     names = [c["name"] for c in parse(data, candidates=5)["candidates"]]
     assert names == ["misty mountain lake", "etc passwd", "night city 2"]
+
+
+def test_names_that_are_not_text_are_rejected():
+    data = {
+        "candidates": [
+            {"name": {"x": 1}, "score": 99},
+            {"name": 5, "score": 98},
+            {"name": ["a"], "score": 97},
+            {"name": "red fox", "score": 50},
+        ]
+    }
+    assert [c["name"] for c in parse(data)["candidates"]] == ["red fox"]
+
+
+def test_reordered_words_count_as_one_name():
+    data = {
+        "candidates": [
+            {"name": "red oval", "score": 60},
+            {"name": "Oval Red", "score": 80},
+            {"name": "blue oval", "score": 70},
+        ]
+    }
+    assert [(c["name"], c["score"]) for c in parse(data)["candidates"]] == [
+        ("oval red", 80),
+        ("blue oval", 70),
+    ]
+
+
+def test_category_helpers():
+    assert category_words("Big City Lights") == ["big", "city"]
+    assert category_words("none") == [] and category_words(None) == [] and category_words(7) == []
+    assert styled_category("nature shots", "title") == "Nature Shots"
+    assert styled_category("N/A", "kebab") is None
+    assert existing_folder_for("nature-shots", ["City", "Nature Shots"]) == "Nature Shots"
+    assert existing_folder_for("space", ["City"]) is None
+    assert existing_folder_for(None, ["City"]) is None
 
 
 def test_essay_name_is_cut_to_the_word_limit():
@@ -323,3 +381,24 @@ def test_damaged_cache_entry_is_a_miss(tmp_path, image):
     backend = ScriptedBackend(json.dumps(GOOD))
     result = make_assessor(tmp_path, backend, cache=cache, prompts=prompts).assess(image, "sha")
     assert not result.cached and len(backend.requests) == 1
+
+
+def test_raw_answer_is_logged_on_one_line(tmp_path, image, caplog):
+    answer = "Here you go:\n" + json.dumps(GOOD, indent=2)
+    with caplog.at_level(logging.DEBUG, logger="pictonym"):
+        make_assessor(tmp_path, ScriptedBackend(answer)).assess(image, "sha")
+    [raw] = [r.getMessage() for r in caplog.records if "raw answer" in r.getMessage()]
+    assert "\n" not in raw and "Here you go:\\n" in raw
+
+
+def test_waiting_message_once_and_only_before_a_real_model_call(tmp_path, image, caplog):
+    assessor = make_assessor(tmp_path, ScriptedBackend(json.dumps(GOOD), json.dumps(GOOD)))
+    with caplog.at_level(logging.INFO, logger="pictonym"):
+        assessor.assess(image, "sha-1")
+        assessor.assess(image, "sha-1")  # cached
+        assessor.assess(image, "sha-2")
+    assert sum("Waiting for stub/m" in r.getMessage() for r in caplog.records) == 1
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="pictonym"):
+        make_assessor(tmp_path, ScriptedBackend()).assess(image, "sha-1")  # all from the cache
+    assert "Waiting" not in caplog.text
