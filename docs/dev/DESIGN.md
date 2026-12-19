@@ -80,11 +80,11 @@ Defaults per backend:
 | `openai` | `https://api.openai.com/v1` | none: `--model` is required | `OPENAI_API_KEY` (optional for local servers) |
 | `anthropic` | `https://api.anthropic.com` | `claude-haiku-5-5` | `ANTHROPIC_API_KEY` |
 
-`rename` options: `--plan PATH` (default: newest plan in `STATE/plans`),
+`rename` options: `--plan PATH` (default: newest plan in `STATE/plans` for this folder),
 `--dry-run` (validate and print, change nothing), `--yes` (no confirmation
 prompt; required when stdin is not a terminal).
 
-`undo` options: `--journal PATH` (default: newest journal not yet undone),
+`undo` options: `--journal PATH` (default: newest journal for this folder not yet undone),
 `--yes`.
 
 Config file: `$XDG_CONFIG_HOME/pictonym/config.toml` (default
@@ -94,7 +94,9 @@ option names with dashes turned into underscores (`backend = "ollama"`,
 built-in default. Unknown keys produce a warning, not an error.
 
 Exit codes: `0` success; `1` runtime error (backend unreachable, invalid
-plan...); `2` usage error (argparse); `3` finished but some images failed;
+plan...); `2` usage error (command line, config file, prompt templates);
+`3` finished, but some images failed or were skipped, or an undo was only
+partly possible;
 `130` interrupted.
 
 ## State folder
@@ -302,7 +304,10 @@ Input: the assessed items. Output: one target path per item.
    unavailable.
    **Incumbents keep their names:** an image whose current stem is one of
    its own candidates keeps that name, even if a newcomer scores higher, so
-   re-running assess on a folder that is already tidy changes nothing.
+   re-running assess on a folder that is already tidy changes nothing. If
+   two existing files claim the same name (`misty-lake.jpg` and
+   `Misty-Lake.PNG`), the one whose current name matches exactly keeps it;
+   the other goes through the normal rules.
 3. Build a bipartite problem per destination folder. Each item may take one
    of its available candidate names, or fall back to a numbered copy of its
    top name. Values:
@@ -359,53 +364,73 @@ folder, POSIX separators.
 `failed` (no usable answer; kept as is). Users may edit `target` by hand
 before `rename`; `rename` re-validates everything.
 
-### Rename (`apply.py`)
+### Rename (`rename.py`, `validate.py`, `moves.py`, `journal.py`)
 
-1. Load and validate the plan (format, version). The plan's `base_dir` must
-   be the FOLDER argument; a plan made for another folder is refused. The
-   default plan is the newest one in the state folder whose `base_dir`
-   matches, so one `--state-dir` can serve several folders. A plan that was
-   already applied is reported in one line ("already applied"), exit 0.
-2. For each `planned` item: source exists and `size`/`mtime_ns` still match,
-   or the size matches and the SHA-256 is unchanged (a `touch` or a sync tool
-   is not a change); otherwise skip with "changed since assess: run assess
-   again to include it". Images in the folder that the plan doesn't know are
-   counted and mentioned; target is inside base folder
-   (reject `..`, absolute paths); targets are unique case-insensitively; a
-   target that exists on disk must be another batch member's source, or
-   the source itself (a case-only rename such as `Foo.JPG` -> `foo.jpg` on
-   a case-insensitive file system).
-   Problems skip that item with a warning; they never abort the whole run.
-3. Folders that must be created are created only if the plan's
+1. Find the plan: `--plan`, or else the newest plan in the state folder for
+   this folder. A plan stored in `FOLDER/.pictonym` belongs to FOLDER even if
+   the folder has since been renamed or moved (a log line notes the old
+   path). With a shared `--state-dir`, the newest plan whose `base_dir` is
+   FOLDER is used. A plan whose recorded folder still exists and is a
+   different folder is refused; one whose folder has vanished is used only
+   when given with `--plan`, with a warning.
+2. "Already applied" means every planned item already reached its target:
+   that is reported in one line, exit 0. If an earlier run did only part of
+   the plan (say one file was read-only), the rest is applied now, and the
+   items done earlier are shown as "renamed earlier".
+3. For each `planned` item: the source exists and `size`/`mtime_ns` still
+   match, or the size matches and the SHA-256 is unchanged (a `touch` or a
+   sync tool is not a change); otherwise skip with "changed since assess:
+   run assess again to include it". Images in the folder that the plan
+   doesn't know are counted and mentioned. Targets must be inside the base
+   folder (no `..`, absolute paths, hidden names or symlinked folders). Image
+   stems must be unique per folder, case-insensitively; other files only
+   block their exact full name. A target that exists on disk must be another
+   batch member's source, or the source itself (a case-only rename such as
+   `Foo.JPG` -> `foo.jpg` on a case-insensitive file system; checked by
+   inode, not by following symlinks). Problems skip that item with a
+   warning; they never abort the whole run.
+4. Folders that must be created are created only if the plan's
    `allow_new_folders` is true (otherwise the item is skipped).
-4. Print the table and ask `Rename N files? [y/N]` unless `--yes`/`--dry-run`.
-5. Two-phase move so swaps and chains (`a->b`, `b->a`) are safe: every source
+5. Print the table and ask `Rename N files? [y/N]` unless `--yes`/`--dry-run`.
+6. Journal first: `STATE/journal/rename-<timestamp>.jsonl` is written whole
+   (temp file, fsync, rename) under the Ctrl+C guard **before** anything
+   moves. It has a header line (plan path, base folder, run id, command,
+   created) and one intent line per file: source, temporary name, target,
+   size, mtime, SHA-256, device and inode.
+7. Two-phase move so swaps and chains (`a->b`, `b->a`) are safe: every source
    is first renamed to a temporary name in its own folder
    (`.pictonym-tmp-<runid>-<index><ext>`), then each temporary file to its
    target. Never overwrites: the final move is a hard link plus unlink where
    the file system supports it (a link fails if the target exists), with an
    existence check plus `os.rename` as the fallback. A target that appeared
    meanwhile fails that one item, and its file goes back to its original name.
-   Ctrl+C is held off for the moment of each move and its journal line; when
-   it arrives, everything moved so far is put back, then exit 130.
-6. Journal: `STATE/journal/rename-<timestamp>.jsonl`. The header (plan path,
-   base folder, run id, command, created) lists every intended move with
-   size and mtime **before** anything moves. Then one line per completed
-   step (`tmp`, `final`, `back`, `mkdir`, `rmdir`), flushed and fsynced as it
-   happens. A crash at any point leaves a journal that `undo` can use.
+   Each completed step is appended to the journal (`mkdir`, `tmp`, `final`,
+   `back`, `rmdir`) and fsynced. Ctrl+C is held off for the moment of each
+   move and its journal line; when it arrives, everything moved so far is put
+   back, then exit 130.
 
-### Undo (`apply.py`)
+### Undo (`undo.py`, `locate.py`)
 
-Reads the newest journal for this folder without an `.undone` marker (or
-`--journal`; undo journals themselves are refused). It works out where each
-file is now (its target, temporary or original name, dropping a duplicate
-hard link left by a crash) and moves it back with the same two-phase method
-as rename. A file whose size or mtime no longer matches was changed or
-replaced by the user: it is skipped with a warning, never moved. Folders it
-created are removed if empty. When every file is back (or skipped because
-the user changed it), the journal is renamed to `*.jsonl.undone`; otherwise
-it stays active and `undo` can be run again. Nothing left to undo is
-reported in one line, exit 0. Undo writes its own journal too.
+1. Find the journal: `--journal`, or else the newest one for this folder
+   that isn't marked `.undone`, following the same folder rules as plans.
+   Undo journals are refused (undoing an undo is not a redo). Empty journals,
+   or ones without intents (a crash before the header was written), are
+   skipped with a warning.
+2. Locate each file from its intent line. It may be under its target,
+   temporary or original name. It is recognised by device and inode first,
+   then by size and mtime, then by SHA-256 when those are ambiguous. Only
+   temporary names are ever unlinked: a duplicate hard link left by a crash
+   always involves one, so a hard link the user made is never removed.
+3. A file that was changed or replaced by the user since the rename is
+   skipped with a warning, never moved. If its original name is taken, the
+   file is left under its visible new name (`park`), never hidden.
+4. Move everything back with the same two-phase method as rename; remove
+   folders the rename created if they are empty. Undo writes its own journal
+   (`unlink` and `park` steps included).
+5. When every file is back, or skipped because the user changed it, the
+   journal is renamed to `*.jsonl.undone` (a partly done undo exits 3). If
+   something could not be restored, it stays active and `undo` can be run
+   again. Nothing left to undo is reported in one line, exit 0.
 
 ### Logging (`logs.py`)
 
