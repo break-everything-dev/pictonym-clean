@@ -87,7 +87,8 @@ prompt; required when stdin is not a terminal).
 `undo` options: `--journal PATH` (default: newest journal for this folder not yet undone),
 `--yes`.
 
-Config file: `$XDG_CONFIG_HOME/pictonym/config.toml` (default
+Config file (read by `assess` only, so a broken one never blocks `rename` or
+`undo`): `$XDG_CONFIG_HOME/pictonym/config.toml` (default
 `~/.config/pictonym/config.toml`) or `--config PATH`. Keys are the long
 option names with dashes turned into underscores (`backend = "ollama"`,
 `model = "..."`, `max_words = 3`). Precedence: command line > config file >
