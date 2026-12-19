@@ -1,0 +1,73 @@
+# Choosing a model
+
+Any model that accepts images works. What matters for Pictonym is that the
+model:
+
+1. recognises subjects specifically (`golden gate bridge` rather than
+   `red bridge`),
+2. follows instructions about length and format, and
+3. is fast enough for your folder. You pay the model's time once per image.
+
+Bigger models do better at 1 and 2. On a graphics card even a mid-size model
+takes a few seconds per image; on a CPU expect closer to a minute.
+
+## Local models with Ollama
+
+Sizes are Ollama's download sizes. While running, a model needs roughly its
+download size plus 1–2 GB for the image and the answer. Use the
+`-instruct` tags of Qwen3-VL: the plain tags point to "thinking" variants,
+which reason at length before answering. Pictonym asks Ollama to switch
+thinking off, but the instruct variants are faster and more predictable.
+
+| Memory free for the model | Model | Download | Notes |
+| --- | --- | --- | --- |
+| 3–4 GB | `qwen3-vl:2b-instruct` | 1.9 GB | Tested. Good names for obvious subjects; scores bunched around 85–92; long rationales. Fine on a CPU. |
+| 4–6 GB | `qwen3-vl:4b-instruct` | 3.3 GB | Tested. More specific than 2B. A good default if you're unsure. |
+| 8 GB | `qwen3-vl:8b-instruct` | 6.2 GB | Not tested by us yet. Widely recommended as the strongest vision model in this size class. |
+| 8 GB | `gemma4:e4b` | 6.6 GB | Not tested by us yet. |
+| 12 GB and up | `gemma4:12b` | 7.7 GB | Not tested by us yet. |
+| 24 GB and up | `qwen3-vl:30b-a3b-instruct` | 20 GB | Not tested by us yet. |
+
+"Tested" means we ran Pictonym's prompts on a varied set of stock photos and
+judged the names by eye. Please send results for the others (see below).
+Models come and go quickly: anything tagged `vision` in the
+[Ollama library](https://ollama.com/search?c=vision) is worth a try.
+
+## Other local servers
+
+llama.cpp's `llama-server`, LM Studio, vLLM and others speak the OpenAI API:
+
+```sh
+pictonym assess ~/Pictures/Wallpapers --backend openai --url http://localhost:8080/v1 --model MODEL
+```
+
+No API key is needed for a local server. Pictonym asks for JSON matching a
+schema and falls back to plain JSON if the server doesn't support schemas.
+
+## Hosted APIs
+
+```sh
+pictonym assess ~/Pictures/Wallpapers --backend anthropic --workers 4     # ANTHROPIC_API_KEY
+pictonym assess ~/Pictures/Wallpapers --backend openai --model MODEL --workers 4   # OPENAI_API_KEY
+```
+
+Hosted models are the most accurate and need no local hardware, but your
+images (downscaled to `--max-side`, 1024 pixels by default) leave your
+machine, and each image costs a small amount. `--workers` sends several
+requests at once.
+
+## Compare models on your own images
+
+Pick 20–30 varied images (copies, so nothing important is at stake) and run:
+
+```sh
+python scripts/compare_models.py ~/Pictures/test-set \
+    --models qwen3-vl:4b-instruct qwen3-vl:8b-instruct gemma4:e4b \
+    --out compare-out
+```
+
+It runs `assess` once per model, writes everything into `compare-out/`
+(your image folder is left alone), prints the time per image and the
+number of failures, and makes `compare-out/contact-sheet.html`: every
+image next to each model's names, scores and rationales. Open it in a
+browser and judge for yourself.
