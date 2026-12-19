@@ -5,11 +5,11 @@ also what :mod:`.rename` runs when Ctrl+C stops a rename halfway.
 
 How files are found: the journal's intent lines name each file's source,
 temporary and target names (see :mod:`.journal`), and undo looks under all
-three. A file counts as "ours" if its size and modification time (or, if
-only the time differs, its SHA-256) match the intent; anything else there
-belongs to someone else and is never touched. If two of the three names are
-hard links to the same file (a crash between the two halves of a move), the
-extra link is removed. Files go back with the same two-phase method as
+three (see :mod:`.locate` for how a file is recognised); anything else
+there belongs to someone else and is never touched. If the temporary name
+is a second hard link to the file (a crash between the two halves of a
+move), that link is removed; only the run's own temporary names are ever
+removed. Files go back with the same two-phase method as
 rename (:mod:`.moves`), through the run's own temporary names, so an
 interrupted undo leaves files where the next undo looks too. A file that
 cannot go back because its old name is taken is moved from its temporary
@@ -21,17 +21,17 @@ because the user changed or deleted it since the rename, and no temporary
 file of that run is left. Otherwise it stays active so ``undo`` can be run
 again after fixing the cause.
 
-Known limit, stated honestly: a file is recognised by size and modification
-time, falling back to SHA-256. A different file with the same size and
-nanosecond modification time under one of the three names would be taken
-for ours; undo would then leave it where it is (it never moves a file onto
-another).
+Which journal: the newest one of this folder that is not undone yet (see
+:func:`pictonym.paths.folder_relation`: a journal kept in the folder's own
+``.pictonym`` belongs to it even after the folder was renamed or moved).
+A journal that records no renames is set aside with a warning.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import shlex
 import stat
 import sys
 from collections.abc import Callable
@@ -39,19 +39,12 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import IO
 
-from .console import command_line, confirm, plural
+from .console import check_folder, command_line, confirm, plural
 from .constants import EXIT_ERROR, EXIT_INTERRUPTED, EXIT_OK, EXIT_PARTIAL
 from .journal import Intent, Journal, JournalError, latest_journal, mark_undone, read_header, read_journal
+from .locate import NOT_OURS, Listings, locate_files, recognise
 from .moves import InterruptGuard, Move, drop_blocked_targets, execute, move_no_replace, run_leftovers
-from .paths import (
-    listdir,
-    os_error_text,
-    parent_folder,
-    same_folder,
-    same_inode,
-    sha256_or_none,
-    symlink_or_file_on_the_way,
-)
+from .paths import GONE, os_error_text, parent_folder, same_inode, symlink_or_file_on_the_way
 from .table import render_moves
 
 log = logging.getLogger(__name__)
@@ -91,14 +84,8 @@ def run_undo(
     terminal to confirm on) or 3 (some files were skipped).
     """
     if journal_path is None:
-        journal_path = latest_journal(state_dir, base_dir)
+        journal_path = _pick_journal(state_dir, base_dir, out)
         if journal_path is None:
-            last = latest_journal(state_dir, base_dir, undone=True)
-            if last is not None:
-                header = read_header(last) or {}
-                print(f"Already undone: the last rename ({header.get('created', '?')}) was undone.", file=out)
-            else:
-                print(f"Nothing to undo in {base_dir}.", file=out)
             return EXIT_OK
     try:
         data = read_journal(journal_path)
@@ -111,13 +98,7 @@ def run_undo(
     if not base_dir.is_dir():
         log.error("folder not found: %s", base_dir)
         return EXIT_ERROR
-    if not same_folder(str(data.header.get("base_dir", "")), base_dir):
-        log.error(
-            "the journal %s is for %s, not for %s; undo it with that folder",
-            journal_path,
-            data.header.get("base_dir"),
-            base_dir,
-        )
+    if not check_folder("journal", journal_path, str(data.header.get("base_dir", "")), base_dir):
         return EXIT_ERROR
     log.info("journal: %s", journal_path)
     run_id = str(data.header.get("run_id", ""))
@@ -132,14 +113,15 @@ def run_undo(
     elif not changed:
         print("Nothing to undo: every file is already back.", file=out)
 
-    try:
-        journal = Journal.create(state_dir / "journal", "undo")
-    except OSError as exc:
-        log.error("cannot write the undo journal in %s: %s", state_dir / "journal", exc)
-        return EXIT_ERROR
     with InterruptGuard() as guard:
         try:
-            journal.write_header(base_dir=base_dir, journal=str(journal_path))
+            journal = Journal.create(
+                state_dir / "journal", "undo", base_dir=base_dir, extra={"journal": str(journal_path)}
+            )
+        except OSError as exc:
+            log.error("cannot write the undo journal in %s: %s", state_dir / "journal", exc)
+            return EXIT_ERROR
+        try:
             report = restore_files(data.intents, data.created_folders, run_id, base_dir, journal, guard)
         except KeyboardInterrupt:
             log.warning("Interrupted. Run `%s` again to finish.", command_line("undo", base_dir, state_dir))
@@ -170,6 +152,38 @@ def run_undo(
     return EXIT_OK
 
 
+def _pick_journal(state_dir: Path, base_dir: Path, out: IO[str]) -> Path | None:
+    """The newest journal of this folder with renames to undo; ``None`` after saying why not."""
+    while True:
+        path = latest_journal(state_dir, base_dir)
+        if path is None:
+            break
+        try:
+            if read_journal(path).intents:
+                return path
+        except JournalError:
+            return path  # run_undo reports it
+        log.warning("setting %s aside: it records no renames (a run stopped before moving anything)", path)
+        mark_undone(path)
+
+    last = latest_journal(state_dir, base_dir, undone=True)
+    if last is not None:
+        header = read_header(last) or {}
+        print(f"Already undone: the last rename ({header.get('created', '?')}) was undone.", file=out)
+        return None
+    print(f"Nothing to undo in {base_dir}.", file=out)
+    other = latest_journal(state_dir, base_dir, relations=(GONE,))
+    if other is not None:
+        recorded = (read_header(other) or {}).get("base_dir", "?")
+        command = command_line("undo", base_dir, state_dir) + " --journal " + shlex.quote(str(other))
+        print(
+            f"The newest journal in {state_dir} is for {recorded}, which no longer exists. "
+            f"If this is that folder, moved or renamed, run: {command}",
+            file=out,
+        )
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Finding the files and putting them back
 # ---------------------------------------------------------------------------
@@ -178,16 +192,10 @@ def run_undo(
 def _preview_undo(intents: list[Intent], base_dir: Path) -> tuple[list[tuple[str, str]], list[str]]:
     """Read-only look at what undo would do: ``(now, before)`` pairs and changed files."""
     pairs, changed = [], []
-    listings = _Listings(base_dir)
-    for intent in intents:
-        if _ours(base_dir, intent.source, intent, listings):
-            continue
-        current = next(
-            (name for name in (intent.target, intent.temp) if _ours(base_dir, name, intent, listings)), None
-        )
+    for intent, current in zip(intents, locate_files(intents, base_dir, Listings(base_dir)), strict=True):
         if current is None:
             changed.append(intent.source)
-        else:
+        elif current != intent.source:
             pairs.append((current, intent.source))
     return sorted(pairs, key=lambda pair: pair[1]), changed
 
@@ -208,21 +216,18 @@ def restore_files(
     """
     guard = guard or InterruptGuard()
     report = UndoReport()
-    listings = _Listings(base_dir)
+    listings = Listings(base_dir)
 
-    # 1. Remove extra hard links left by a crash between link() and unlink().
+    # 1. Remove extra links under temporary names, left by a crash between link() and unlink().
     for intent in intents:
-        _drop_extra_links(intent, base_dir, listings, journal)
+        _drop_extra_temp_link(intent, base_dir, listings, journal)
 
     # 2. Find each file and decide what to do with it.
     moves: list[Move] = []
-    for intent in intents:
-        if _ours(base_dir, intent.source, intent, listings):
+    for intent, current in zip(intents, locate_files(intents, base_dir, listings), strict=True):
+        if current == intent.source:
             report.already_back += 1
             continue
-        current = next(
-            (name for name in (intent.target, intent.temp) if _ours(base_dir, name, intent, listings)), None
-        )
         if current is None:
             log.warning(
                 "not restoring %s: the renamed file was changed or deleted since the rename", intent.source
@@ -247,9 +252,11 @@ def restore_files(
     report.blocked.extend(move.target for move in moves if move.state != "done")
 
     # 4. A file that could not go back must not stay hidden: give it its new name again.
-    after = _Listings(base_dir)
+    after = Listings(base_dir)
     for intent in intents:
-        if not _ours(base_dir, intent.temp, intent, after) or os.path.lexists(base_dir / intent.target):
+        if recognise(base_dir, intent.temp, intent, after) == NOT_OURS or os.path.lexists(
+            base_dir / intent.target
+        ):
             continue
         try:
             move_no_replace(base_dir / intent.temp, base_dir / intent.target)
@@ -269,31 +276,33 @@ def restore_files(
     return report
 
 
-def _drop_extra_links(intent: Intent, base_dir: Path, listings: _Listings, journal: Journal) -> None:
-    """If two of a file's three names are hard links to it, remove the extra one.
+def _drop_extra_temp_link(intent: Intent, base_dir: Path, listings: Listings, journal: Journal) -> None:
+    """Remove the temporary name if it is a second hard link to the file under its source or target.
 
-    The name kept is the first of source, temporary, target. A name only
-    counts if the folder lists it with exactly that spelling, and a link is
-    only removed while the file has more than one, so on a case-insensitive
-    file system two spellings of one entry are never mistaken for two links.
+    Every crash between the two halves of a move (link, then unlink) leaves
+    the file under its temporary name and one other name, so removing the
+    temporary link loses nothing. Only the run's own temporary names are
+    ever removed: hard links the user made are left alone. A name only
+    counts if the folder lists it with exactly that spelling, and only while
+    the file has more than one link, so on a case-insensitive file system
+    two spellings of one entry are never mistaken for two links.
     """
-    kept: list[tuple[str, os.stat_result]] = []
-    for name in (intent.source, intent.temp, intent.target):
-        info = listings.lstat(name)
-        if info is None or not stat.S_ISREG(info.st_mode):
+    temp_info = listings.lstat(intent.temp)
+    if temp_info is None or not stat.S_ISREG(temp_info.st_mode) or temp_info.st_nlink < 2:
+        return
+    for other in (intent.source, intent.target):
+        info = listings.lstat(other)
+        if info is None or not same_inode(info, temp_info):
             continue
-        twin = next((other for other, other_info in kept if same_inode(info, other_info)), None)
-        if twin is not None and info.st_nlink > 1:
-            try:
-                os.unlink(base_dir / name)
-            except OSError as exc:
-                log.warning("cannot remove the extra link %s: %s", name, os_error_text(exc))
-                continue
-            listings.forget(name)
-            journal.write({"step": "unlink", "path": name, "same_as": twin})
-            log.info("removed %s, an extra link to %s left by an interrupted run", name, twin)
-            continue
-        kept.append((name, info))
+        try:
+            os.unlink(base_dir / intent.temp)
+        except OSError as exc:
+            log.warning("cannot remove the extra link %s: %s", intent.temp, os_error_text(exc))
+            return
+        listings.forget(intent.temp)
+        journal.write({"step": "unlink", "path": intent.temp, "same_as": other})
+        log.info("removed %s, an extra link to %s left by an interrupted run", intent.temp, other)
+        return
 
 
 def _restore_problem(intent: Intent, current: str, base_dir: Path) -> str | None:
@@ -305,16 +314,6 @@ def _restore_problem(intent: Intent, current: str, base_dir: Path) -> str | None
     if folder and not (base_dir / folder).is_dir():
         return f"folder {folder}/ no longer exists"
     return None
-
-
-def _ours(base_dir: Path, relative: str, intent: Intent, listings: _Listings) -> bool:
-    """Is the file at ``relative`` the one the intent moved (size and time, or content)?"""
-    info = listings.lstat(relative)
-    if info is None or not stat.S_ISREG(info.st_mode) or info.st_size != intent.size:
-        return False
-    if info.st_mtime_ns == intent.mtime_ns:
-        return True
-    return bool(intent.sha256) and sha256_or_none(base_dir / relative) == intent.sha256
 
 
 def _remove_created_folder(folder: str, base_dir: Path, journal: Journal) -> None:
@@ -329,30 +328,3 @@ def _remove_created_folder(folder: str, base_dir: Path, journal: Journal) -> Non
         return
     journal.write({"step": "rmdir", "path": folder})
     log.info("removed folder %s/", folder)
-
-
-class _Listings:
-    """Exact names per folder, listed once, for "is this name really there?" checks.
-
-    On a case-insensitive file system ``lstat("Foo.JPG")`` also finds
-    ``foo.jpg``; going by the folder listing tells the two apart.
-    """
-
-    def __init__(self, base_dir: Path) -> None:
-        self.base_dir = base_dir
-        self._names: dict[str, set[str]] = {}
-
-    def lstat(self, relative: str) -> os.stat_result | None:
-        """``os.lstat`` of the entry with exactly this name, or ``None``."""
-        folder, name = parent_folder(relative), PurePosixPath(relative).name
-        if folder not in self._names:
-            self._names[folder] = set(listdir(self.base_dir / folder if folder else self.base_dir))
-        if name not in self._names[folder]:
-            return None
-        try:
-            return os.lstat(self.base_dir / relative)
-        except OSError:
-            return None
-
-    def forget(self, relative: str) -> None:
-        self._names.get(parent_folder(relative), set()).discard(PurePosixPath(relative).name)

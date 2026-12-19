@@ -1,12 +1,12 @@
 """``rename``: applying a plan to disk.
 
-:func:`run_rename` is the command. It finds the plan (:func:`latest_plan`:
-the newest plan made for this folder, so several folders can share one
-``--state-dir``), refuses a plan made for another folder or one already
-applied, checks every item against the disk (:mod:`.validate`), shows the
-table and asks. Then it:
+:func:`run_rename` is the command. It finds the plan and the items an
+earlier run of the same plan already renamed (:mod:`.plan_lookup`; if
+that is all of them, it says so in one line), checks every other item
+against the disk (:mod:`.validate`), shows the table and asks. Then it:
 
-1. writes the journal's intent lines (:mod:`.journal`) before any file moves;
+1. writes the journal with its intent lines (:mod:`.journal`) before any
+   file moves;
 2. creates the folders the plan needs;
 3. moves the files in two phases (:mod:`.moves`), journaling each step.
 
@@ -17,7 +17,6 @@ command exits with code 130.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import secrets
@@ -30,10 +29,11 @@ from typing import IO, Any
 
 from .console import command_line, confirm, plural
 from .constants import EXIT_ERROR, EXIT_INTERRUPTED, EXIT_OK, EXIT_PARTIAL
-from .journal import TMP_PREFIX, Intent, Journal, JournalError, journal_of_plan, mark_undone, read_journal
-from .moves import InterruptGuard, Move, execute, run_leftovers
-from .paths import join_path, listdir, newest_first, os_error_text, parent_folder, safe_relative, same_folder
-from .plan import FAILED, PLANNED, UNCHANGED, Item, PlanError, load_plan
+from .journal import TMP_PREFIX, Intent, Journal, mark_undone
+from .moves import InterruptGuard, Move, execute
+from .paths import join_path, listdir, os_error_text, parent_folder, safe_relative
+from .plan import FAILED, PLANNED, UNCHANGED, Item
+from .plan_lookup import EarlierRuns, find_plan, needs_move
 from .scanner import scan
 from .table import render_table
 from .undo import restore_files
@@ -41,29 +41,7 @@ from .validate import CHANGED, MISSING, validate_plan
 
 log = logging.getLogger(__name__)
 
-
-def latest_plan(state_dir: Path, base_dir: Path | None = None) -> Path | None:
-    """The newest ``plans/plan-*.json`` in ``state_dir`` (by name), or ``None``.
-
-    With ``base_dir``, only plans made for that folder count, so several
-    folders can share one ``--state-dir``. A plan that cannot be read is
-    returned anyway, so the caller reports it instead of quietly using an
-    older one.
-    """
-    for path in newest_first((state_dir / "plans").glob("plan-*.json")):
-        if base_dir is None:
-            return path
-        recorded = _plan_base_dir(path)
-        if recorded is None or same_folder(recorded, base_dir):
-            return path
-    return None
-
-
-def _plan_base_dir(path: Path) -> str | None:
-    try:
-        return str(json.loads(path.read_text(encoding="utf-8"))["base_dir"])
-    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
-        return None
+DONE_EARLIER = "renamed earlier"  # table note for items an earlier run of the plan renamed
 
 
 def run_rename(
@@ -87,64 +65,33 @@ def run_rename(
     Items that already failed in ``assess`` do not change the exit code.
     """
     assess_command = command_line("assess", base_dir, state_dir)
-    if plan_path is None:
-        plan_path = latest_plan(state_dir, base_dir)
-        if plan_path is None:
-            elsewhere = " (the plans there are for other folders)" if latest_plan(state_dir) else ""
-            log.error(
-                "no plan found for %s in %s%s; run `%s` first",
-                base_dir,
-                state_dir / "plans",
-                elsewhere,
-                assess_command,
-            )
-            return EXIT_ERROR
-    try:
-        plan = load_plan(plan_path)
-    except PlanError as exc:
-        log.error("%s", exc)
-        return EXIT_ERROR
-    if not base_dir.is_dir():
-        log.error("folder not found: %s", base_dir)
-        return EXIT_ERROR
-    if not same_folder(plan.base_dir, base_dir):
-        log.error(
-            "the plan %s was made for %s, not for %s; run `%s` to make a plan for this folder",
-            plan_path,
-            plan.base_dir,
-            base_dir,
-            assess_command,
-        )
-        return EXIT_ERROR
-    log.info("plan: %s", plan_path)
+    found = find_plan(plan_path, base_dir, state_dir)
+    if isinstance(found, int):
+        return found
+    plan_path, plan = found
 
-    applied = journal_of_plan(state_dir, plan_path, base_dir)
-    if applied is not None:
-        journal_path, header = applied
-        try:
-            earlier_intents = read_journal(journal_path).intents
-        except JournalError as exc:
-            log.error("%s", exc)
-            return EXIT_ERROR
-        if run_leftovers(base_dir, earlier_intents, str(header.get("run_id", ""))):
-            log.error(
-                "an earlier rename with this plan was interrupted (journal %s); run `%s` first",
-                journal_path,
-                command_line("undo", base_dir, state_dir),
-            )
-            return EXIT_ERROR
+    # Items an earlier run of this plan already renamed are done; the rest are checked again.
+    earlier = EarlierRuns.find(state_dir, plan_path, base_dir)
+    if earlier.stop is not None:
+        return earlier.stop
+    if earlier.done and not any(needs_move(item) and item.source not in earlier.done for item in plan.items):
+        print(f"This plan was already applied at {earlier.when} (journal {earlier.journal}).", file=out)
+        return EXIT_OK
+    if earlier.done:
         print(
-            f"This plan was already applied at {header.get('created', '?')} (journal {journal_path}).",
+            f"{plural(len(earlier.done), 'item')} of this plan {'was' if len(earlier.done) == 1 else 'were'} "
+            f"already renamed at {earlier.when}; the others are checked again.",
             file=out,
         )
-        return EXIT_OK
+    to_check = [item for item in plan.items if item.source not in earlier.done]
 
-    _warn_about_leftovers(plan.items, base_dir)
+    _warn_about_leftovers(to_check, base_dir)
     allow_new_folders = plan.settings.get("allow_new_folders") is True
-    moves, skipped = validate_plan(plan.items, base_dir, allow_new_folders)
+    moves, skipped = validate_plan(to_check, base_dir, allow_new_folders)
 
-    print(render_table(plan.items, skipped=skipped), file=out)
-    counts = _Counts.of(plan.items, moves, skipped)
+    notes = {source: DONE_EARLIER for source in earlier.done}
+    print(render_table(plan.items, skipped=skipped, notes=notes), file=out)
+    counts = _Counts.of(plan.items, moves, skipped, set(earlier.done))
     print(counts.before_line(), file=out)
     changed = sum(1 for reason in skipped.values() if reason in (CHANGED, MISSING))
     if changed:
@@ -173,30 +120,22 @@ def run_rename(
         return stop
 
     run_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
-    intents = []
-    for index, move in enumerate(moves):
-        temp_name = f"{TMP_PREFIX}{run_id}-{index}{PurePosixPath(move.source).suffix}"
-        move.temp = join_path(parent_folder(move.source), temp_name)
-        try:
-            info = os.lstat(base_dir / move.source)
-        except OSError as exc:  # gone since the check a moment ago
-            move.state, move.error = "failed", os_error_text(exc)
-            log.error("cannot move %s: %s", move.source, move.error)
-            continue
-        sha256 = move.item.sha256 if move.item else ""
-        move.intent = Intent(move.source, move.temp, move.target, info.st_size, info.st_mtime_ns, sha256)
-        intents.append(move.intent)
-    try:
-        journal = Journal.create(state_dir / "journal", "rename", run_id)
-    except OSError as exc:
-        log.error("cannot write the rename journal in %s: %s", state_dir / "journal", exc)
-        return EXIT_ERROR
-
+    intents = _intents(moves, run_id, base_dir)
     created: list[str] = []
     with InterruptGuard() as guard:
         try:
-            journal.write_header(base_dir=base_dir, plan=str(plan_path.resolve()))
-            journal.write_all([intent.to_json() for intent in intents])
+            journal = Journal.create(
+                state_dir / "journal",
+                "rename",
+                base_dir=base_dir,
+                run_id=run_id,
+                extra={"plan": str(plan_path.resolve())},
+                lines=[intent.to_json() for intent in intents],
+            )
+        except OSError as exc:
+            log.error("cannot write the rename journal in %s: %s", state_dir / "journal", exc)
+            return EXIT_ERROR
+        try:
             guard.check()
             ready = [move for move in moves if move.state == "pending"]
             _create_folders(ready, base_dir, journal, guard, created)
@@ -223,6 +162,33 @@ def run_rename(
     return EXIT_PARTIAL if (counts.failed_now or skipped) else EXIT_OK
 
 
+def _intents(moves: list[Move], run_id: str, base_dir: Path) -> list[Intent]:
+    """Give each move its temporary name and record how to recognise its file later."""
+    intents = []
+    for index, move in enumerate(moves):
+        temp_name = f"{TMP_PREFIX}{run_id}-{index}{PurePosixPath(move.source).suffix}"
+        move.temp = join_path(parent_folder(move.source), temp_name)
+        try:
+            info = os.lstat(base_dir / move.source)
+        except OSError as exc:  # gone since the check a moment ago
+            move.state, move.error = "failed", os_error_text(exc)
+            log.error("cannot move %s: %s", move.source, move.error)
+            continue
+        sha256 = move.item.sha256 if move.item else ""
+        move.intent = Intent(
+            move.source,
+            move.temp,
+            move.target,
+            info.st_size,
+            info.st_mtime_ns,
+            sha256,
+            device=info.st_dev,
+            inode=info.st_ino,
+        )
+        intents.append(move.intent)
+    return intents
+
+
 @dataclass
 class _Counts:
     """What happened to the plan's items. The numbers always add up to the item count."""
@@ -232,37 +198,44 @@ class _Counts:
     unchanged: int
     skipped: int
     failed_in_assess: int
+    done_earlier: int = 0
     renamed: int = 0
     failed_now: int = 0
 
     @classmethod
-    def of(cls, items: list[Item], moves: list[Move], skipped: dict[str, str]) -> _Counts:
+    def of(cls, items: list[Item], moves: list[Move], skipped: dict[str, str], done: set[str]) -> _Counts:
         planned = [item for item in items if item.status == PLANNED]
         skipped_count = sum(1 for item in planned if item.source in skipped)
+        done_count = sum(1 for item in planned if item.source in done)
         return cls(
             total=len(items),
             to_rename=len(moves),
             unchanged=sum(1 for item in items if item.status == UNCHANGED)
             + len(planned)
             - skipped_count
+            - done_count
             - len(moves),
             skipped=skipped_count,
             failed_in_assess=sum(1 for item in items if item.status == FAILED),
+            done_earlier=done_count,
         )
 
     def record_run(self, moves: list[Move]) -> None:
         self.renamed = sum(1 for move in moves if move.state == "done")
         self.failed_now = len(moves) - self.renamed
 
+    def _earlier(self) -> str:
+        return f"{self.done_earlier} {DONE_EARLIER}, " if self.done_earlier else ""
+
     def before_line(self) -> str:
         return (
-            f"{self.to_rename} to rename, {self.unchanged} unchanged, {self.skipped} skipped, "
-            f"{self.failed_in_assess} failed in assess ({self.total} in the plan)."
+            f"{self.to_rename} to rename, {self._earlier()}{self.unchanged} unchanged, "
+            f"{self.skipped} skipped, {self.failed_in_assess} failed in assess ({self.total} in the plan)."
         )
 
     def after_line(self) -> str:
         return (
-            f"{self.renamed} renamed, {self.unchanged} unchanged, {self.skipped} skipped, "
+            f"{self.renamed} renamed, {self._earlier()}{self.unchanged} unchanged, {self.skipped} skipped, "
             f"{self.failed_in_assess + self.failed_now} failed ({self.total} in the plan)."
         )
 

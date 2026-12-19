@@ -18,6 +18,7 @@ import stat
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 
+from .constants import STATE_DIR_NAME
 from .scanner import sha256_file
 
 # "plan-20261219-101500.json", "rename-20261219-102000-2.jsonl" (second run in the same second)
@@ -109,6 +110,36 @@ def same_folder(recorded: str, base_dir: Path) -> bool:
         return bool(recorded) and os.path.samefile(recorded, base_dir)
     except OSError:
         return False
+
+
+# How a plan or journal relates to the folder it is used with (see folder_relation).
+SAME = "same"  # made for this folder
+MOVED = "moved"  # made for another path, but kept in this folder's own state folder
+GONE = "gone"  # made for a folder that no longer exists (maybe this one, moved)
+OTHER = "other"  # made for another folder that still exists
+
+
+def folder_relation(recorded: str, base_dir: Path, stored_at: Path) -> str:
+    """Does a plan or journal (kept at ``stored_at``, made for ``recorded``) belong to ``base_dir``?
+
+    A file kept in ``base_dir/.pictonym`` belongs to ``base_dir`` even if it
+    names another path: the folder was renamed, moved or remounted since.
+    With another state folder, a recorded folder that no longer exists may
+    be this one, moved; only a recorded folder that still exists and is a
+    different folder is certainly someone else's.
+    """
+    if same_folder(recorded, base_dir):
+        return SAME
+    if Path(stored_at).resolve().is_relative_to((Path(base_dir) / STATE_DIR_NAME).resolve()):
+        return MOVED
+    if recorded and not os.path.exists(recorded):
+        return GONE
+    return OTHER
+
+
+def is_default_state_dir(base_dir: Path, state_dir: Path) -> bool:
+    """True if ``state_dir`` is ``base_dir/.pictonym``."""
+    return Path(state_dir).resolve() == (Path(base_dir) / STATE_DIR_NAME).resolve()
 
 
 def newest_first(paths: Iterable[Path]) -> list[Path]:

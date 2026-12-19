@@ -456,9 +456,11 @@ src/pictonym/
   apply.py         rename and undo entry point: the safety rules, what the CLI imports
   rename.py        rename: find the plan, check it, ask, journal, move; roll back on Ctrl+C
   undo.py          undo: find each file by its journal intent and put it back
+  plan_lookup.py   which plan to apply, and which of its items earlier runs already renamed
   validate.py      check a plan's items against the disk before anything moves
   moves.py         two-phase never-overwrite moves, the Ctrl+C guard, leftover temp files
   journal.py       journal format (intents, steps), fsynced writing, reading, finding
+  locate.py        recognise a renamed file on disk (inode, size and time, content)
   paths.py         safe relative paths, symlink and same-file checks, small file helpers
   console.py       the confirmation prompt and the copy-paste next-step commands
   table.py         plain-text result table

@@ -471,10 +471,11 @@ def test_new_folder_differing_only_in_case_is_refused(base, state):
 
 
 def test_plan_for_another_folder_is_refused(base, state, tmp_path, caplog):
+    # ACCEPTANCE 18(b): `rename Other --plan Wallpapers/.pictonym/plans/plan.json`
     other = tmp_path / "other"
     write_files(other, "a.jpg")
     write_files(base, "a.jpg")
-    plan_path = plan_moves(state, other, {"a.jpg": "lake.jpg"})
+    plan_path = plan_moves(other / ".pictonym", other, {"a.jpg": "lake.jpg"})
     with caplog.at_level(logging.ERROR, logger="pictonym"):
         code, _out = rename(plan_path, base, state)
     assert code == 1
@@ -895,5 +896,211 @@ def test_latest_journal_orders_same_second_runs(state):
         "rename-20261219-103000.jsonl.undone",
         "undo-20261219-104000.jsonl",
     ]:
-        (folder / name).write_text("")
+        (folder / name).write_text(json.dumps({"format": "pictonym-journal", "version": 1}) + "\n")
     assert latest_journal(state).name == "rename-20261219-102000-2.jsonl"
+
+
+# ---------------------------------------------------------------------------
+# Fix round 2: moved folders, partly applied plans, look-alike files,
+# hard links, empty journals
+# ---------------------------------------------------------------------------
+
+
+def test_undo_after_the_folder_was_moved(base, state, tmp_path, caplog):
+    write_files(base, "x.jpg", "y.jpg")
+    rename(plan_moves(state, base, {"x.jpg": "ex.jpg", "y.jpg": "why.jpg"}), base, state)
+    moved = tmp_path / "renamed-folder"
+    base.rename(moved)
+
+    with caplog.at_level(logging.INFO, logger="pictonym"):
+        code, out = undo(moved, moved / ".pictonym")
+    assert code == 0, out
+    assert contents(moved) == {"x.jpg": "x.jpg", "y.jpg": "y.jpg"}
+    assert "it is kept in" in caplog.text  # a note that the journal names the old path
+
+
+def test_explicit_journal_after_the_folder_was_moved(base, state, tmp_path):
+    write_files(base, "x.jpg")
+    rename(plan_moves(state, base, {"x.jpg": "ex.jpg"}), base, state)
+    journal = latest_journal(state, base)
+    moved = tmp_path / "renamed-folder"
+    base.rename(moved)
+    moved_journal = moved / ".pictonym" / "journal" / journal.name
+    assert undo(moved, moved / ".pictonym", moved_journal)[0] == 0
+    assert contents(moved) == {"x.jpg": "x.jpg"}
+
+
+def test_rename_with_a_plan_of_a_moved_folder(base, state, tmp_path):
+    write_files(base, "x.jpg")
+    plan_moves(state, base, {"x.jpg": "ex.jpg"})
+    moved = tmp_path / "renamed-folder"
+    base.rename(moved)
+    assert rename(None, moved, moved / ".pictonym")[0] == 0
+    assert contents(moved) == {"ex.jpg": "x.jpg"}
+
+
+def test_copied_folder_uses_its_own_plan_and_journal(base, state, tmp_path):
+    # The plan and journal name the original folder, which still exists, but they
+    # are kept in the copy's own .pictonym, so they belong to the copy.
+    import shutil
+
+    write_files(base, "x.jpg")
+    rename(plan_moves(state, base, {"x.jpg": "ex.jpg"}), base, state)
+    copy = tmp_path / "copy"
+    shutil.copytree(base, copy)
+    assert undo(copy, copy / ".pictonym")[0] == 0
+    assert contents(copy) == {"x.jpg": "x.jpg"}
+    assert contents(base) == {"ex.jpg": "x.jpg"}  # the original is untouched
+
+
+def test_shared_state_dir_and_a_moved_folder(tmp_path, caplog):
+    shared = tmp_path / "pictonym-state"
+    first = tmp_path / "first"
+    write_files(first, "a.jpg")
+    rename(plan_moves(shared, first, {"a.jpg": "lake.jpg"}), first, shared)
+    moved = tmp_path / "moved"
+    first.rename(moved)
+
+    code, out = undo(moved, shared)  # nothing for this path, but a journal for the vanished one
+    assert code == 0 and "Nothing to undo" in out and "--journal" in out and str(first) in out
+    journal = latest_journal(shared, moved, relations=("gone",))
+    with caplog.at_level(logging.WARNING, logger="pictonym"):
+        assert undo(moved, shared, journal)[0] == 0
+    assert "no longer exists" in caplog.text
+    assert contents(moved) == {"a.jpg": "a.jpg"}
+
+
+def test_shared_state_dir_refuses_another_existing_folders_journal(tmp_path, caplog):
+    shared = tmp_path / "pictonym-state"
+    first, second = tmp_path / "first", tmp_path / "second"
+    write_files(first, "a.jpg")
+    second.mkdir()
+    rename(plan_moves(shared, first, {"a.jpg": "lake.jpg"}), first, shared)
+    journal = latest_journal(shared, first)
+    with caplog.at_level(logging.ERROR, logger="pictonym"):
+        assert undo(second, shared, journal)[0] == 1
+    assert str(first) in caplog.text and str(second) in caplog.text
+    assert contents(first) == {"lake.jpg": "a.jpg"}
+
+
+def test_partly_applied_plan_renames_the_rest_later(base, state, monkeypatch):
+    write_files(base, "a.jpg", "b.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "pond.jpg"})
+    real_move = move_engine.move_no_replace
+
+    def blocked_once(source: Path, target: Path) -> None:
+        if target.name == "pond.jpg":
+            raise PermissionError(13, "Permission denied")
+        real_move(source, target)
+
+    monkeypatch.setattr(move_engine, "move_no_replace", blocked_once)
+    assert rename(plan_path, base, state)[0] == 3
+    monkeypatch.undo()
+    assert contents(base) == {"lake.jpg": "a.jpg", "b.jpg": "b.jpg"}
+
+    code, out = rename(plan_path, base, state)  # the cause is fixed: the rest is renamed
+    assert code == 0, out
+    assert "1 item of this plan was already renamed at" in out
+    assert "1 renamed, 1 renamed earlier, 0 unchanged, 0 skipped, 0 failed (2 in the plan)." in out
+    assert "renamed earlier" in out.splitlines()[2]  # the table row of a.jpg
+    assert contents(base) == {"lake.jpg": "a.jpg", "pond.jpg": "b.jpg"}
+
+    code, out = rename(plan_path, base, state)
+    assert code == 0 and out.startswith("This plan was already applied at ")
+
+    assert undo(base, state)[0] == 0  # the second run
+    assert contents(base) == {"lake.jpg": "a.jpg", "b.jpg": "b.jpg"}
+    assert undo(base, state)[0] == 0  # the first run
+    assert contents(base) == {"a.jpg": "a.jpg", "b.jpg": "b.jpg"}
+
+
+def test_plan_with_an_item_skipped_earlier_is_not_applied(base, state):
+    write_files(base, "a.jpg", "b.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "pond.jpg"})
+    (base / "b.jpg").write_text("edited after assess")
+    assert rename(plan_path, base, state)[0] == 3
+    code, out = rename(plan_path, base, state)
+    assert code == 3 and "skipped: changed since assess" in out and "already applied" not in out
+
+
+def test_swap_of_files_with_equal_size_and_time_is_undone(base, state):
+    write_files(base, "a.jpg", "b.jpg", "c.jpg")
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        os.utime(base / name, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+    rename(plan_moves(state, base, {"a.jpg": "b.jpg", "b.jpg": "a.jpg", "c.jpg": "sea.jpg"}), base, state)
+    assert contents(base) == {"a.jpg": "b.jpg", "b.jpg": "a.jpg", "sea.jpg": "c.jpg"}
+
+    code, out = undo(base, state)
+    assert code == 0, out
+    assert contents(base) == {"a.jpg": "a.jpg", "b.jpg": "b.jpg", "c.jpg": "c.jpg"}
+
+
+def test_undo_keeps_hard_links_the_user_made(base, state):
+    write_files(base, "a.jpg", "c.jpg")
+    os.link(base / "a.jpg", base / "b.jpg")  # a deduplication tool made these one file
+    rename(plan_moves(state, base, {"a.jpg": "x.jpg", "b.jpg": "a.jpg", "c.jpg": "sea.jpg"}), base, state)
+    assert sorted(contents(base)) == ["a.jpg", "sea.jpg", "x.jpg"]
+
+    code, out = undo(base, state)
+    assert code == 0, out
+    assert contents(base) == {"a.jpg": "a.jpg", "b.jpg": "a.jpg", "c.jpg": "c.jpg"}
+    assert (base / "a.jpg").stat().st_nlink == 2 and os.path.samefile(base / "a.jpg", base / "b.jpg")
+    assert "unlink" not in steps_of(next((state / "journal").glob("undo-*.jsonl")))
+
+
+def test_journal_lines_record_the_inode(base, state):
+    write_files(base, "a.jpg")
+    rename(plan_moves(state, base, {"a.jpg": "lake.jpg"}), base, state)
+    intent = journal_lines(latest_journal(state, base))[1]
+    info = (base / "lake.jpg").stat()
+    assert (intent["device"], intent["inode"]) == (info.st_dev, info.st_ino)
+
+
+def test_journal_is_never_left_half_written(base, state, monkeypatch, caplog):
+    write_files(base, "a.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg"})
+    real_fsync = os.fsync
+
+    def disk_full(fd: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", disk_full)
+    with caplog.at_level(logging.ERROR, logger="pictonym"):
+        assert rename(plan_path, base, state)[0] == 1
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    assert "cannot write the rename journal" in caplog.text
+    assert contents(base) == {"a.jpg": "a.jpg"}
+    assert list((state / "journal").iterdir()) == []  # no empty or partial journal, no temporary file
+
+
+def test_ctrl_c_while_the_journal_is_written_changes_nothing(base, state, monkeypatch):
+    write_files(base, "a.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg"})
+    real_fsync = os.fsync
+    calls = []
+
+    def fsync_then_signal(fd: int) -> None:
+        real_fsync(fd)
+        if not calls:
+            calls.append(fd)
+            os.kill(os.getpid(), signal.SIGINT)  # held by the guard until the journal is complete
+
+    monkeypatch.setattr(os, "fsync", fsync_then_signal)
+    code, _out = rename(plan_path, base, state)
+    assert code == 130
+    assert contents(base) == {"a.jpg": "a.jpg"}
+    assert latest_journal(state, base) is None  # complete, then marked undone
+
+
+def test_empty_and_intentless_journals_do_not_block_undo(base, state, caplog):
+    write_files(base, "a.jpg")
+    rename(plan_moves(state, base, {"a.jpg": "lake.jpg"}), base, state)
+    folder = state / "journal"
+    (folder / "rename-29991231-235958.jsonl").write_text("")  # an empty file from an older version
+    header = {"format": "pictonym-journal", "version": 1, "command": "rename", "base_dir": str(base)}
+    (folder / "rename-29991231-235959.jsonl").write_text(json.dumps(header) + "\n")  # header only
+    with caplog.at_level(logging.WARNING, logger="pictonym"):
+        code, out = undo(base, state)
+    assert code == 0, out
+    assert contents(base) == {"a.jpg": "a.jpg"}
+    assert "it is empty" in caplog.text and "records no renames" in caplog.text

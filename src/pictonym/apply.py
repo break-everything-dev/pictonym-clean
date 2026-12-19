@@ -23,15 +23,18 @@ each do one job; read them in this order:
 
 * :mod:`.rename`: the ``rename`` command (find the plan, check, ask, move).
 * :mod:`.undo`: the ``undo`` command, and putting files back after Ctrl+C.
+* :mod:`.plan_lookup`: which plan, and what earlier runs of it already did.
 * :mod:`.validate`: checking a plan's items against the disk.
 * :mod:`.moves`: the two-phase, never-overwrite move engine and the Ctrl+C guard.
 * :mod:`.journal`: the journal file (format, writing, reading, finding).
+* :mod:`.locate`: recognising a renamed file on disk.
 * :mod:`.paths` and :mod:`.console`: small helpers they share.
 """
 
 from .journal import latest_journal
 from .moves import find_leftover_temp_files
-from .rename import latest_plan, run_rename
+from .plan_lookup import latest_plan
+from .rename import run_rename
 from .undo import run_undo
 
 __all__ = ["find_leftover_temp_files", "latest_journal", "latest_plan", "run_rename", "run_undo"]

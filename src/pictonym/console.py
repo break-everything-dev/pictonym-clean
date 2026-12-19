@@ -15,7 +15,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import IO
 
-from .constants import EXIT_ERROR, EXIT_INTERRUPTED, EXIT_OK, STATE_DIR_NAME
+from .constants import EXIT_ERROR, EXIT_INTERRUPTED, EXIT_OK
+from .paths import GONE, MOVED, OTHER, folder_relation, is_default_state_dir
 
 log = logging.getLogger(__name__)
 
@@ -23,7 +24,7 @@ log = logging.getLogger(__name__)
 def command_line(verb: str, base_dir: Path, state_dir: Path) -> str:
     """The exact command to run next, with ``--state-dir`` when it is not the default."""
     words = ["pictonym", verb, str(base_dir)]
-    if Path(state_dir).resolve() != (Path(base_dir) / STATE_DIR_NAME).resolve():
+    if not is_default_state_dir(base_dir, state_dir):
         words += ["--state-dir", str(state_dir)]
     return shlex.join(words)
 
@@ -60,3 +61,31 @@ def confirm(
         return None
     print("Cancelled; nothing was changed.", file=out)
     return EXIT_OK
+
+
+def check_folder(what: str, path: Path, recorded: str, base_dir: Path, hint: str = "") -> bool:
+    """Say how a plan or journal relates to ``base_dir``; ``False`` if it is another folder's.
+
+    See :func:`pictonym.paths.folder_relation`. A file kept in the folder's own
+    ``.pictonym`` gets a note in the log; one made for a folder that no
+    longer exists, a warning; one made for another existing folder is refused.
+    """
+    relation = folder_relation(recorded, base_dir, path)
+    if relation == OTHER:
+        log.error("the %s %s is for %s, not for %s%s", what, path, recorded, base_dir, hint)
+        return False
+    if relation == MOVED:
+        log.info(
+            "the %s was made for %s; it is kept in %s, so it belongs there (moved or renamed)",
+            what,
+            recorded,
+            base_dir,
+        )
+    elif relation == GONE:
+        log.warning(
+            "the %s was made for %s, which no longer exists; using it for %s (every file is checked first)",
+            what,
+            recorded,
+            base_dir,
+        )
+    return True

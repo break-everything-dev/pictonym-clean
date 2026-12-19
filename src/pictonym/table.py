@@ -31,14 +31,18 @@ ELLIPSIS = "…"
 GAP = "  "
 
 
-def render_table(items: list[Item], *, skipped: Mapping[str, str] | None = None) -> str:
+def render_table(
+    items: list[Item], *, skipped: Mapping[str, str] | None = None, notes: Mapping[str, str] | None = None
+) -> str:
     """Return the result table for ``items`` (one row each, in the given order).
 
     ``skipped`` optionally maps an item's ``source`` to the reason ``rename``
-    will not touch it; such rows get the note ``skipped: <reason>``. The
-    returned text ends without a newline.
+    will not touch it; such rows get the note ``skipped: <reason>``.
+    ``notes`` maps a ``source`` to a note shown as is (such as "renamed
+    earlier"). The returned text ends without a newline.
     """
     skipped = skipped or {}
+    notes = notes or {}
     header = ("#", "current", "new", "score", "note")
     rows = [header]
     for number, item in enumerate(items, start=1):
@@ -48,7 +52,10 @@ def render_table(items: list[Item], *, skipped: Mapping[str, str] | None = None)
                 _shorten(_printable(item.source), MAX_PATH_WIDTH),
                 _shorten(_printable(item.target or "-") if item.status != FAILED else "-", MAX_PATH_WIDTH),
                 _score(item),
-                _shorten(_printable(_note(item, skipped.get(item.source))), MAX_NOTE_WIDTH),
+                _shorten(
+                    _printable(notes.get(item.source) or _note(item, skipped.get(item.source))),
+                    MAX_NOTE_WIDTH,
+                ),
             )
         )
 
