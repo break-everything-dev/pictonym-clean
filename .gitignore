@@ -16,3 +16,7 @@ htmlcov/
 # Local evaluation material (images, plans, reports) never belongs in the repo
 eval/
 *.local.*
+
+# Output of scripts/compare_models.py
+compare-out/
+*.html
