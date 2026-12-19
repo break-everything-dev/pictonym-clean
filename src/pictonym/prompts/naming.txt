@@ -1,0 +1,13 @@
+Suggest file names for this image.
+
+Answer with one JSON object with these keys, in this order:
+- "description": one sentence saying what the image shows.
+- "candidates": exactly $candidates different names, best first. Each has:
+  - "name": at most $max_words words, never more. Name the main subject plus its most distinctive visible detail (setting, colour, time of day, style or mood). No articles, no verbs, no sentences, no file extension. No generic words: image, wallpaper, picture, photo, background, beautiful, aesthetic, HD, 4k. Never invent things that are not visible. For visible text or logos, name the subject, not the text, unless the text is the subject.
+  - "score": 0 to 100, how easily someone could pick out this image from a folder of wallpapers using only the name. 90+ specific and unmistakable; 70-89 accurate but could fit other images; 40-69 partly generic; below 40 vague or wrong.
+  - "rationale": one short sentence, under 12 words.
+$category_block
+Example answer for a different image:
+{"description": "A red fox standing in deep snow at dusk.", "candidates": [{"name": "red fox snow", "score": 93, "rationale": "Subject plus its most distinctive setting."}, {"name": "fox winter dusk", "score": 84, "rationale": "Accurate, but dusk is less distinctive."}, {"name": "snowy wildlife", "score": 55, "rationale": "Too generic to pick it out."}]}
+
+Reply with JSON only.
