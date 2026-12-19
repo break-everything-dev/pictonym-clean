@@ -5,7 +5,7 @@ is TOML; its keys are the long ``assess`` option names with dashes turned into
 underscores, for example::
 
     backend = "ollama"
-    model = "qwen2.5vl:7b"
+    model = "qwen3-vl:4b-instruct"
     max_words = 3
     style = "kebab"
 

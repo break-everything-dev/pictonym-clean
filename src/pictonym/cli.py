@@ -71,7 +71,7 @@ workflow:
 
 MAIN_EPILOG = f"""\
 examples:
-  local model (Ollama):  pictonym assess ~/Pictures/Wallpapers --model qwen2.5vl:7b
+  local model (Ollama):  pictonym assess ~/Pictures/Wallpapers --model qwen3-vl:4b-instruct
   hosted model:          export ANTHROPIC_API_KEY=...
                          pictonym assess ~/Pictures/Wallpapers --backend anthropic
 
@@ -81,7 +81,7 @@ files:
   FOLDER/{STATE_DIR_NAME}/logs/      one log file per run
   FOLDER/{STATE_DIR_NAME}/{CACHE_FILE_NAME}  cached model answers (reruns resume and reuse them)
   config file: {default_config_path()}
-               keys are the long assess options, e.g. model = "qwen2.5vl:7b", max_words = 3
+               keys are the long assess options, e.g. model = "qwen3-vl:4b-instruct", max_words = 3
 
 exit codes:
   0 success, 1 error, 2 usage error, 3 finished but some images failed, 130 interrupted
@@ -91,7 +91,7 @@ Run `pictonym COMMAND --help` for the options of each command.
 
 ASSESS_EPILOG = """\
 examples:
-  pictonym assess ~/Pictures/Wallpapers --model qwen2.5vl:7b
+  pictonym assess ~/Pictures/Wallpapers --model qwen3-vl:4b-instruct
   pictonym assess ~/Pictures/Wallpapers --backend openai --url http://localhost:8080/v1 --model MODEL
   pictonym assess ~/Pictures/Wallpapers --backend anthropic --workers 4
   pictonym assess ~/Pictures/Wallpapers --model MODEL --organize --no-new-folders
@@ -182,13 +182,30 @@ def _add_assess_options(parser: argparse.ArgumentParser) -> None:
     add(
         "--api-key-env", metavar="VAR", help="environment variable holding the API key (default: per backend)"
     )
-    add("--recursive", action="store_true", default=None, help="include images in subfolders")
-    add("--organize", action="store_true", default=None, help="also move images into theme folders")
+    # The --no-... forms let the command line switch off something the config file turned on.
+    add(
+        "--recursive",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="include images in subfolders (default: no)",
+    )
+    add(
+        "--organize",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="also move images into theme folders (default: no)",
+    )
     add(
         "--no-new-folders",
         action="store_true",
         default=None,
         help="with --organize: only use folders that already exist",
+    )
+    add(
+        "--new-folders",
+        dest="no_new_folders",
+        action="store_false",
+        help="with --organize: allow new theme folders (the default; overrides the config file)",
     )
     add(
         "--candidates",
