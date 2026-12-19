@@ -197,8 +197,9 @@ Each backend is one small module with one class:
 
 ```python
 class Backend(Protocol):
-    name: str                       # "ollama", "openai", "anthropic"
-    def check(self) -> None: ...    # fast reachability/model check; raises BackendError
+    name: str  # "ollama", "openai", "anthropic"
+
+    def check(self) -> None: ...  # fast reachability/model check; raises BackendError
     def generate(self, req: VisionRequest) -> str: ...  # raw text answer
 ```
 
