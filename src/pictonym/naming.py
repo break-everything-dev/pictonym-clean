@@ -14,9 +14,13 @@ STYLES = ("kebab", "snake", "title")
 # Words that add length but little meaning. They are dropped only when a name
 # is longer than allowed, so "lake in the mist" can still become a 3-word name.
 FILLER_WORDS = frozenset(
-    "a an the of with and in on at by for to from "
-    "image picture photo wallpaper background".split()
-)
+    {
+        # grammar words
+        "a", "an", "the", "of", "with", "and", "in", "on", "at", "by", "for", "to", "from",
+        # words that describe every file in a wallpaper folder
+        "image", "picture", "photo", "wallpaper", "background",
+    }
+)  # fmt: skip
 
 _NON_WORD = re.compile(r"[^a-z0-9]+")
 
