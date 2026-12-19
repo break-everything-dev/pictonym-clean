@@ -453,7 +453,14 @@ src/pictonym/
   naming.py        normalise/render names, keys, suffixes
   resolve.py       destinations, reserved names, Hungarian assignment
   plan.py          Plan/Item dataclasses, JSON load/save, validation
-  apply.py         rename (two-phase + journal), undo
+  apply.py         rename and undo entry point: the safety rules, what the CLI imports
+  rename.py        rename: find the plan, check it, ask, journal, move; roll back on Ctrl+C
+  undo.py          undo: find each file by its journal intent and put it back
+  validate.py      check a plan's items against the disk before anything moves
+  moves.py         two-phase never-overwrite moves, the Ctrl+C guard, leftover temp files
+  journal.py       journal format (intents, steps), fsynced writing, reading, finding
+  paths.py         safe relative paths, symlink and same-file checks, small file helpers
+  console.py       the confirmation prompt and the copy-paste next-step commands
   table.py         plain-text result table
   backends/__init__.py  registry
   backends/base.py      VisionRequest, BackendError, HTTP helpers (retries)

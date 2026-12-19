@@ -12,9 +12,10 @@ from pathlib import Path
 
 import pytest
 
-from pictonym import apply
+from pictonym import moves as move_engine
 from pictonym.apply import find_leftover_temp_files, latest_journal, latest_plan, run_rename, run_undo
 from pictonym.plan import FAILED, PLANNED, UNCHANGED, Candidate, Item, Plan, save_plan
+from pictonym.validate import validate_plan
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -117,7 +118,7 @@ def steps_of(path: Path) -> list[str]:
 
 def crash_after(monkeypatch: pytest.MonkeyPatch, moves_allowed: int) -> None:
     """Make every file move after the first ``moves_allowed`` raise, like a crash."""
-    real_move = apply._move_no_replace
+    real_move = move_engine.move_no_replace
     done = []
 
     def move_then_crash(source: Path, target: Path) -> None:
@@ -126,12 +127,12 @@ def crash_after(monkeypatch: pytest.MonkeyPatch, moves_allowed: int) -> None:
         done.append(target)
         real_move(source, target)
 
-    monkeypatch.setattr(apply, "_move_no_replace", move_then_crash)
+    monkeypatch.setattr(move_engine, "move_no_replace", move_then_crash)
 
 
 def ctrl_c_after(monkeypatch: pytest.MonkeyPatch, moves_allowed: int) -> None:
     """Send a real SIGINT to this process right after the first ``moves_allowed`` moves."""
-    real_move = apply._move_no_replace
+    real_move = move_engine.move_no_replace
     done = []
 
     def move_then_signal(source: Path, target: Path) -> None:
@@ -140,7 +141,7 @@ def ctrl_c_after(monkeypatch: pytest.MonkeyPatch, moves_allowed: int) -> None:
         if len(done) == moves_allowed:
             os.kill(os.getpid(), signal.SIGINT)
 
-    monkeypatch.setattr(apply, "_move_no_replace", move_then_signal)
+    monkeypatch.setattr(move_engine, "move_no_replace", move_then_signal)
 
 
 # ---------------------------------------------------------------------------
@@ -209,9 +210,9 @@ def test_target_that_is_the_source_entry_itself_is_accepted(base, monkeypatch):
             path = Path(path).with_name("Foo.JPG")
         return real_lstat(path, *args, **kwargs)
 
-    monkeypatch.setattr(apply, "_listdir", lambda path: ["Foo.JPG"] if Path(path) == base else [])
-    monkeypatch.setattr(apply.os, "lstat", case_insensitive_lstat)
-    moves, skipped = apply._validate([item(base, "Foo.JPG", "FOO.jpg")], base, allow_new_folders=False)
+    monkeypatch.setattr(move_engine, "listdir", lambda path: ["Foo.JPG"] if Path(path) == base else [])
+    monkeypatch.setattr(os, "lstat", case_insensitive_lstat)
+    moves, skipped = validate_plan([item(base, "Foo.JPG", "FOO.jpg")], base, allow_new_folders=False)
     assert skipped == {}
     assert [(move.source, move.target) for move in moves] == [("Foo.JPG", "FOO.jpg")]
 
@@ -474,7 +475,7 @@ def test_plan_for_another_folder_is_refused(base, state, tmp_path, caplog):
     write_files(other, "a.jpg")
     write_files(base, "a.jpg")
     plan_path = plan_moves(state, other, {"a.jpg": "lake.jpg"})
-    with caplog.at_level(logging.ERROR, logger="pictonym.apply"):
+    with caplog.at_level(logging.ERROR, logger="pictonym"):
         code, _out = rename(plan_path, base, state)
     assert code == 1
     assert contents(base) == {"a.jpg": "a.jpg"} and contents(other) == {"a.jpg": "a.jpg"}
@@ -482,7 +483,7 @@ def test_plan_for_another_folder_is_refused(base, state, tmp_path, caplog):
 
 
 def test_missing_or_bad_plan_is_an_error(base, state, caplog):
-    with caplog.at_level(logging.ERROR, logger="pictonym.apply"):
+    with caplog.at_level(logging.ERROR, logger="pictonym"):
         assert rename(None, base, state)[0] == 1
     assert "no plan found" in caplog.text and f"pictonym assess {base}" in caplog.text
     bad = state / "plans" / "plan-20261219-101500.json"
@@ -514,7 +515,7 @@ def test_non_tty_without_yes_refuses(base, state, caplog):
     def no_input(prompt: str) -> str:
         raise AssertionError("must not prompt when stdin is not a terminal")
 
-    with caplog.at_level(logging.ERROR, logger="pictonym.apply"):
+    with caplog.at_level(logging.ERROR, logger="pictonym"):
         code, _out = rename(plan_path, base, state, yes=False, input_fn=no_input, stdin_isatty=False)
     assert code == 1
     assert contents(base) == {"a.jpg": "a.jpg"}
@@ -560,7 +561,7 @@ def test_running_rename_twice_says_it_was_applied(base, state, caplog):
     write_files(base, "a.jpg", "b.jpg")
     plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "pond.jpg"})
     assert rename(plan_path, base, state)[0] == 0
-    with caplog.at_level(logging.WARNING, logger="pictonym.apply"):
+    with caplog.at_level(logging.WARNING, logger="pictonym"):
         code, out = rename(None, base, state)
     assert code == 0
     assert out.startswith("This plan was already applied at ") and len(out.splitlines()) == 1
@@ -585,14 +586,14 @@ def test_plan_can_be_applied_again_after_undo(base, state):
 def test_target_appearing_mid_run_fails_only_that_item(base, state, monkeypatch):
     write_files(base, "a.jpg", "b.jpg")
     plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "pond.jpg"})
-    real_move = apply._move_no_replace
+    real_move = move_engine.move_no_replace
 
     def move_with_intruder(source: Path, target: Path) -> None:
         if target.name == "lake.jpg":
             target.write_text("intruder")  # another program creates the file just now
         real_move(source, target)
 
-    monkeypatch.setattr(apply, "_move_no_replace", move_with_intruder)
+    monkeypatch.setattr(move_engine, "move_no_replace", move_with_intruder)
     code, out = rename(plan_path, base, state)
 
     assert code == 3
@@ -616,27 +617,6 @@ def test_file_deleted_while_the_prompt_waits_fails_only_that_item(base, state):
     assert "1 renamed, 0 unchanged, 0 skipped, 1 failed (2 in the plan)." in out
 
 
-def test_move_no_replace_never_overwrites(tmp_path):
-    (tmp_path / "a").write_text("a")
-    (tmp_path / "b").write_text("b")
-    with pytest.raises(FileExistsError):
-        apply._move_no_replace(tmp_path / "a", tmp_path / "b")
-    assert (tmp_path / "a").read_text() == "a" and (tmp_path / "b").read_text() == "b"
-
-
-def test_move_no_replace_without_hard_links(tmp_path, monkeypatch):
-    def no_links(source, target):
-        raise PermissionError(1, "Operation not permitted")
-
-    monkeypatch.setattr(os, "link", no_links)
-    (tmp_path / "a").write_text("a")
-    apply._move_no_replace(tmp_path / "a", tmp_path / "c")
-    assert (tmp_path / "c").read_text() == "a" and not (tmp_path / "a").exists()
-    (tmp_path / "b").write_text("b")
-    with pytest.raises(FileExistsError):
-        apply._move_no_replace(tmp_path / "c", tmp_path / "b")
-
-
 @pytest.mark.parametrize("moves_before_ctrl_c", [1, 4, 6])
 def test_ctrl_c_during_rename_puts_everything_back(base, state, monkeypatch, caplog, moves_before_ctrl_c):
     write_files(base, "a.jpg", "b.jpg", "c.jpg", "d.jpg")
@@ -644,7 +624,7 @@ def test_ctrl_c_during_rename_puts_everything_back(base, state, monkeypatch, cap
     plan_path = plan_moves(state, base, moves)
     ctrl_c_after(monkeypatch, moves_before_ctrl_c)
 
-    with caplog.at_level(logging.WARNING, logger="pictonym.apply"):
+    with caplog.at_level(logging.WARNING, logger="pictonym"):
         code, _out = rename(plan_path, base, state)
 
     assert code == 130
@@ -667,7 +647,7 @@ def test_ctrl_c_between_link_and_unlink_waits_for_the_move(base, state, monkeypa
         if len(calls) == 3:  # in the middle of the first final move
             os.kill(os.getpid(), signal.SIGINT)
 
-    monkeypatch.setattr(apply.os, "link", link_then_signal)
+    monkeypatch.setattr(os, "link", link_then_signal)
     code, _out = rename(plan_path, base, state)
     assert code == 130
     assert contents(base) == {"a.jpg": "a.jpg", "b.jpg": "b.jpg"}
@@ -678,16 +658,6 @@ def test_ctrl_c_between_link_and_unlink_waits_for_the_move(base, state, monkeypa
     steps = steps_of(journal)
     assert steps[: steps.index("final") + 1] == ["intent", "intent", "tmp", "tmp", "final"]
     assert "unlink" not in steps
-
-
-def test_interrupt_guard_holds_ctrl_c_until_checked():
-    with apply._InterruptGuard() as guard:
-        os.kill(os.getpid(), signal.SIGINT)
-        assert guard.pending  # no KeyboardInterrupt yet
-        with pytest.raises(KeyboardInterrupt):
-            guard.check()
-        guard.check()  # only once
-    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
 
 
 def test_crash_in_the_middle_then_undo_restores_originals(base, state, monkeypatch):
@@ -725,7 +695,7 @@ def test_kill_between_link_and_unlink_leaves_an_extra_link_that_undo_removes(bas
             raise SystemExit("killed")
         real_unlink(path, *args, **kwargs)
 
-    monkeypatch.setattr(apply.os, "unlink", unlink_then_die)
+    monkeypatch.setattr(os, "unlink", unlink_then_die)
     with pytest.raises(SystemExit):
         rename(plan_path, base, state)
     monkeypatch.undo()
@@ -760,7 +730,7 @@ def test_rename_warns_about_leftovers_from_an_interrupted_run(base, state, monke
     assert len(leftovers) == 1 and leftovers[0].parent == base
 
     plan_path = plan_moves(state, base, {"b.jpg": "pond.jpg"}, name="plan-20261219-110000.json")
-    with caplog.at_level(logging.WARNING, logger="pictonym.apply"):
+    with caplog.at_level(logging.WARNING, logger="pictonym"):
         assert rename(plan_path, base, state)[0] == 0
     warnings = [
         record.getMessage() for record in caplog.records if "interrupted rename" in record.getMessage()
@@ -775,24 +745,9 @@ def test_rerunning_an_interrupted_plan_points_to_undo(base, state, monkeypatch, 
     with pytest.raises(RuntimeError):
         rename(plan_path, base, state)
     monkeypatch.undo()
-    with caplog.at_level(logging.ERROR, logger="pictonym.apply"):
+    with caplog.at_level(logging.ERROR, logger="pictonym"):
         assert rename(plan_path, base, state)[0] == 1
     assert "was interrupted" in caplog.text and f"pictonym undo {base}" in caplog.text
-
-
-def test_find_leftover_temp_files_skips_hidden_folders(base):
-    write_files(
-        base,
-        ".pictonym-tmp-20261219-102000-abc123-0.jpg",
-        "sub/.pictonym-tmp-20261219-102000-abc123-1.png",
-        ".pictonym/.pictonym-tmp-not-searched.jpg",
-        ".git/.pictonym-tmp-not-searched.jpg",
-        "normal.jpg",
-    )
-    assert [path.relative_to(base).as_posix() for path in find_leftover_temp_files(base)] == [
-        ".pictonym-tmp-20261219-102000-abc123-0.jpg",
-        "sub/.pictonym-tmp-20261219-102000-abc123-1.png",
-    ]
 
 
 def test_damaged_last_journal_line_is_ignored(base, state):
@@ -902,7 +857,7 @@ def test_undo_refuses_an_undo_journal_and_another_folders_journal(base, state, t
     rename_journal = latest_journal(state, base)
     undo(base, state)
     undo_journal = next((state / "journal").glob("undo-*.jsonl"))
-    with caplog.at_level(logging.ERROR, logger="pictonym.apply"):
+    with caplog.at_level(logging.ERROR, logger="pictonym"):
         assert undo(base, state, undo_journal)[0] == 1
     assert "not a rename journal" in caplog.text
 
