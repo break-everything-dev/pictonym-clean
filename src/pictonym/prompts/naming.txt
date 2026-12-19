@@ -1,13 +1,18 @@
-Suggest file names for this image.
+Suggest $candidates different file names for this image.
 
-Answer with one JSON object with these keys, in this order:
-- "description": one sentence saying what the image shows.
-- "candidates": exactly $candidates different names, best first. Each has:
-  - "name": at most $max_words words, never more. Name the main subject plus its most distinctive visible detail (setting, colour, time of day, style or mood). No articles, no verbs, no sentences, no file extension. No generic words: image, wallpaper, picture, photo, background, beautiful, aesthetic, HD, 4k. Never invent things that are not visible. For visible text or logos, name the subject, not the text, unless the text is the subject.
-  - "score": 0 to 100, how easily someone could pick out this image from a folder of wallpapers using only the name. 90+ specific and unmistakable; 70-89 accurate but could fit other images; 40-69 partly generic; below 40 vague or wrong.
-  - "rationale": one short sentence, under 12 words.
+Each name:
+- $word_range words, never more. Lowercase, separated by spaces.
+- Main subject first, then its most distinctive visible detail (place, colour, light, weather, time of day, style).
+- A noun phrase, not a sentence: no "a", "the", verbs, numbers or file extension.
+- Never use: image, picture, photo, wallpaper, background, view, beautiful, aesthetic, scenic, hd, 4k.
+- Only what you can see. Name a famous place only if you are sure. For visible text or logos, name the subject, not the text, unless the text is the subject.
+- Each name uses different key words; do not just reorder the same words.
+Good names: $good_examples. Bad: "beautiful scenery", "photo of fox", "snow red fox".
+
+Score each name yourself, 0-100: how easily someone could pick this image out of a folder of wallpapers using only that name.
+90-100 specific and unmistakable; 70-89 accurate but could fit other images; 40-69 partly generic; under 40 vague or wrong.
+Give different scores unless two names are truly equally good.
 $category_block
-Example answer for a different image:
-{"description": "A red fox standing in deep snow at dusk.", "candidates": [{"name": "red fox snow", "score": 93, "rationale": "Subject plus its most distinctive setting."}, {"name": "fox winter dusk", "score": 84, "rationale": "Accurate, but dusk is less distinctive."}, {"name": "snowy wildlife", "score": 55, "rationale": "Too generic to pick it out."}]}
-
-Reply with JSON only.
+Answer in this shape (angle brackets are placeholders):
+{"description": "<one sentence about the image>",
+ "candidates": [{"name": "<$word_range words>", "score": <0-100>, "rationale": "<why this score, under 12 words>"}, ...]$category_shape}

@@ -1,10 +1,20 @@
 """Loading and rendering the prompt templates, the answer schema and ``prompt_hash``.
 
 The prompt text lives in ``prompts/system.txt`` and ``prompts/naming.txt``
-(``string.Template`` files with ``$candidates``, ``$max_words`` and
-``$category_block``), separate from the backends, so prompts can be tuned
-without touching code. ``--prompt-dir`` may hold replacements for either
-file.
+(``string.Template`` files), separate from the backends, so prompts can be
+tuned without touching code. ``--prompt-dir`` may hold replacements for
+either file. Placeholders:
+
+* ``$candidates``: how many names to ask for;
+* ``$max_words`` and ``$word_range`` (``"2 or 3"`` for a limit of 3);
+* ``$good_examples``: example names cut to the word limit, so the examples
+  never contradict the limit;
+* ``$category_block`` and ``$category_shape``: the theme-folder request and
+  its part of the answer shape, both empty unless organising.
+
+The prompt shows the answer's shape with placeholders rather than a filled-in
+example: small models copy example scores and rationales word for word, which
+would make the scores useless for settling name clashes.
 
 ``prompt_hash`` (first 12 hex characters of SHA-256 over both rendered
 prompts and the schema) goes into the cache key and the plan, so changing a
@@ -26,6 +36,9 @@ log = logging.getLogger(__name__)
 
 SYSTEM_FILE = "system.txt"
 NAMING_FILE = "naming.txt"
+# Example names shown to the model, cut to --max-words when rendering.
+EXAMPLE_NAMES = ("red fox snow", "foggy harbour dawn", "neon city street")
+
 # Broad themes suggested when --organize may create new folders.
 SUGGESTED_THEMES = (
     "nature",
@@ -90,6 +103,30 @@ def category_block(organize: bool, existing_folders: list[str], allow_new_folder
     return "\n" + "\n".join(lines) + "\n"
 
 
+def word_range(max_words: int) -> str:
+    """How the word limit is phrased: ``"1"``, ``"1 or 2"``, ``"2 or 3"``, ``"2 to 5"``.
+
+    >>> [word_range(n) for n in (1, 2, 3, 5)]
+    ['1', '1 or 2', '2 or 3', '2 to 5']
+    """
+    if max_words <= 1:
+        return "1"
+    if max_words == 2:
+        return "1 or 2"
+    if max_words == 3:
+        return "2 or 3"
+    return f"2 to {max_words}"
+
+
+def good_examples(max_words: int) -> str:
+    """The example names, each cut to ``max_words`` words, quoted and comma-separated.
+
+    >>> good_examples(2)
+    '"red fox", "foggy harbour", "neon city"'
+    """
+    return ", ".join('"' + " ".join(name.split()[:max_words]) + '"' for name in EXAMPLE_NAMES)
+
+
 def answer_schema(candidates: int, with_category: bool) -> dict[str, Any]:
     """JSON schema of the answer, for backends with structured output."""
     candidate = {
@@ -136,7 +173,14 @@ def build_prompts(
 ) -> Prompts:
     """Render both templates and compute the schema and ``prompt_hash``."""
     block = category_block(organize, existing_folders or [], allow_new_folders)
-    values = {"candidates": candidates, "max_words": max_words, "category_block": block}
+    values = {
+        "candidates": candidates,
+        "max_words": max_words,
+        "word_range": word_range(max_words),
+        "good_examples": good_examples(max_words),
+        "category_block": block,
+        "category_shape": ', "category": "<folder>"' if block else "",
+    }
     system_text, system_source = load_template(SYSTEM_FILE, prompt_dir)
     naming_text, naming_source = load_template(NAMING_FILE, prompt_dir)
     system = _render(system_text, system_source, values).strip()

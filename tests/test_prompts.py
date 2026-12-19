@@ -10,8 +10,10 @@ from pictonym.prompts import PromptError, answer_schema, build_prompts, category
 def test_built_in_prompts_render_without_leftover_placeholders():
     prompts = build_prompts(candidates=4, max_words=2)
     assert "$" not in prompts.system + prompts.naming
-    assert "exactly 4 different names" in prompts.naming
-    assert "at most 2 words" in prompts.naming
+    assert "Suggest 4 different file names" in prompts.naming
+    assert "1 or 2 words, never more" in prompts.naming
+    # Example names are cut to the word limit so they never contradict it.
+    assert '"red fox"' in prompts.naming and '"red fox snow"' not in prompts.naming
     assert "JSON" in prompts.system
     assert "category" not in prompts.naming
     assert not prompts.with_category
@@ -25,10 +27,10 @@ def test_built_in_prompt_asks_for_the_essentials():
         '"candidates"',
         '"score"',
         '"rationale"',
-        "0 to 100",
+        "0-100",
         "wallpaper",
         "4k",
-        "Never invent",
+        "Only what you can see",
         "under 12 words",
     ):
         assert phrase in text, phrase
