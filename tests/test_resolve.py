@@ -200,7 +200,7 @@ def value_of_result(items: list[Item], penalty: int) -> int:
         if item.fallback:
             total += 1000 * max(item.candidates[0].score - penalty, 0)
         else:
-            total += 1001 * item.candidates[item.chosen_rank - 1].score
+            total += 1001 * item.candidates[item.chosen_rank - 1].score + 1
     return total
 
 
@@ -211,7 +211,7 @@ def best_value_by_brute_force(items: list[Item], reserved: set[str], penalty: in
         options = [(None, 1000 * max(item.candidates[0].score - penalty, 0))]
         for candidate in item.candidates:
             if candidate.name not in reserved:
-                options.append((candidate.name, 1001 * candidate.score))
+                options.append((candidate.name, 1001 * candidate.score + 1))
         choices.append(options)
     best = 0
     for combination in itertools.product(*choices):
@@ -224,7 +224,7 @@ def best_value_by_brute_force(items: list[Item], reserved: set[str], penalty: in
 def test_resolve_matches_brute_force_on_random_batches(tmp_path):
     rng = random.Random(42)
     pool = ["lake", "pond", "hill", "sky", "road", "tree"]
-    for case in range(250):
+    for case in range(400):
         folder = tmp_path / f"case-{case}"
         folder.mkdir()
         names = pool[: rng.randint(1, 6)]
@@ -235,7 +235,10 @@ def test_resolve_matches_brute_force_on_random_batches(tmp_path):
         items = []
         for index in range(rng.randint(1, 6)):
             picked = rng.sample(names, rng.randint(1, min(3, len(names))))
-            scores = sorted((rng.randint(0, 100) for _ in picked), reverse=True)
+            # Half the cases use few distinct scores, so ties and the shortcut for
+            # uncontested names get exercised.
+            score_range = [0, 50, 80, 100] if case % 2 else list(range(101))
+            scores = sorted((rng.choice(score_range) for _ in picked), reverse=True)
             items.append(make_item(folder, f"{index}.jpg", *zip(picked, scores, strict=True)))
         targets = resolve(folder, items, suffix_penalty=penalty)
         assert len({target.casefold() for target in targets.values()}) == len(items)
@@ -267,7 +270,7 @@ def test_case_only_clash_with_existing_file(tmp_path):
 
 
 def test_case_only_clash_in_title_style(tmp_path):
-    (tmp_path / "misty lake.txt").write_text("notes")
+    (tmp_path / "misty lake.png").write_bytes(b"an image not in the batch")
     items = [make_item(tmp_path, "a.jpg", ("Misty Lake", 90), ("Calm Water", 70))]
     assert resolve(tmp_path, items, style="title") == {"a.jpg": "Calm Water.jpg"}
 
@@ -283,10 +286,76 @@ def test_same_stem_with_different_extensions_clashes(tmp_path):
 def test_reserved_existing_file_leads_to_lowest_free_number(tmp_path):
     (tmp_path / "lake.jpg").write_bytes(b"someone else")
     (tmp_path / "lake-2.webp").write_bytes(b"someone else")
-    (tmp_path / "LAKE-3").mkdir()  # folders reserve names too
+    (tmp_path / "LAKE-3.GIF").write_bytes(b"someone else")
     items = [make_item(tmp_path, "a.jpg", ("lake", 90))]
     assert resolve(tmp_path, items) == {"a.jpg": "lake-4.jpg"}
     assert items[0].fallback
+
+
+def test_other_files_only_reserve_their_exact_name(tmp_path):
+    (tmp_path / "notes.txt").write_text("not an image")
+    (tmp_path / "lake").mkdir()
+    (tmp_path / "sky.jpg.part").write_bytes(b"an unfinished download")
+    items = [
+        make_item(tmp_path, "a.jpg", ("notes", 90)),
+        make_item(tmp_path, "b.jpg", ("lake", 90)),
+        make_item(tmp_path, "c.jpg", ("sky", 90)),
+    ]
+    assert resolve(tmp_path, items) == {"a.jpg": "notes.jpg", "b.jpg": "lake.jpg", "c.jpg": "sky.jpg"}
+
+
+def test_score_zero_name_beats_numbered_name(tmp_path):
+    item = make_item(tmp_path, "a.jpg", ("calm", 0))
+    assert resolve(tmp_path, [item]) == {"a.jpg": "calm.jpg"}
+    assert not item.fallback
+
+
+def test_incumbent_keeps_its_name_against_a_more_confident_newcomer(tmp_path):
+    items = [
+        make_item(tmp_path, "sunset.jpg", ("golden-sunset", 90), ("sunset", 40)),
+        make_item(tmp_path, "b.jpg", ("sunset", 95), ("dusk", 20)),
+        make_item(tmp_path, "Lake.JPG", ("lake", 50)),
+        make_item(tmp_path, "c.jpg", ("lake", 99)),
+    ]
+    targets = resolve(tmp_path, items)
+    assert targets == {
+        "sunset.jpg": "sunset.jpg",
+        "b.jpg": "sunset-2.jpg",
+        "Lake.JPG": "lake.jpg",
+        "c.jpg": "lake-2.jpg",
+    }
+    statuses = {item.source: (item.status, item.chosen_rank) for item in items}
+    assert statuses["sunset.jpg"] == (UNCHANGED, 2)
+    assert statuses["Lake.JPG"] == (PLANNED, 1)
+
+
+def test_two_incumbents_of_one_name_follow_the_normal_rules(tmp_path):
+    items = [
+        make_item(tmp_path, "sunset.jpg", ("sunset", 60), ("dusk", 55)),
+        make_item(tmp_path, "sunset.png", ("sunset", 90), ("glow", 10)),
+    ]
+    assert resolve(tmp_path, items) == {"sunset.jpg": "dusk.jpg", "sunset.png": "sunset.png"}
+
+
+def test_incumbent_moving_to_another_folder_does_not_hold_its_old_name(tmp_path):
+    items = [
+        make_item(tmp_path, "sunset.jpg", ("sunset", 60), category="sky"),
+        make_item(tmp_path, "b.jpg", ("sunset", 90)),
+    ]
+    assert resolve(tmp_path, items, organize=True) == {"sunset.jpg": "sky/sunset.jpg", "b.jpg": "sunset.jpg"}
+
+
+def test_equal_scores_thousand_images_over_five_hundred_names_is_fast(tmp_path):
+    rng = random.Random(500)
+    names = [f"name-{index}" for index in range(500)]
+    items = [
+        make_item(tmp_path, f"img-{index:04d}.jpg", *((name, 80) for name in rng.sample(names, 3)))
+        for index in range(1000)
+    ]
+    started = time.perf_counter()
+    targets = resolve(tmp_path, items)
+    assert time.perf_counter() - started < 5
+    assert len({target.casefold() for target in targets.values()}) == 1000
 
 
 def test_candidate_that_looks_numbered_is_not_reused_as_a_fallback(tmp_path):
@@ -391,6 +460,17 @@ def test_organize_does_not_create_folder_where_a_file_is_in_the_way(tmp_path):
     (tmp_path / "Space").write_text("a file, not a folder")
     item = make_item(tmp_path, "a.jpg", ("galaxy", 90), category="space")
     assert resolve(tmp_path, [item], organize=True) == {"a.jpg": "galaxy.jpg"}
+
+
+def test_organize_never_uses_a_custom_state_folder(tmp_path):
+    state = tmp_path / "pictonym-state"
+    state.mkdir()
+    items = [
+        make_item(tmp_path, "a.jpg", ("galaxy", 90), category="pictonym-state"),
+        make_item(tmp_path, "b.jpg", ("nebula", 90), category=".pictonym"),
+    ]
+    targets = resolve(tmp_path, items, organize=True, state_dir=state)
+    assert targets == {"a.jpg": "galaxy.jpg", "b.jpg": "nebula.jpg"}
 
 
 def test_organize_ignored_without_flag(tmp_path):
