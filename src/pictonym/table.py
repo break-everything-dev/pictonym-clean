@@ -10,10 +10,13 @@
 
 Pure formatting: no colours, no terminal queries, no I/O. Column widths
 follow the content up to a cap; longer cells are shortened with ``…``.
+Widths are measured in terminal columns, so names with CJK characters or
+emoji (two columns each) and decomposed accents (zero) still line up.
 """
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Mapping
 from pathlib import PurePosixPath
 
@@ -49,14 +52,14 @@ def render_table(items: list[Item], *, skipped: Mapping[str, str] | None = None)
             )
         )
 
-    widths = [max(len(row[col]) for row in rows) for col in range(4)]
+    widths = [max(display_width(row[col]) for row in rows) for col in range(4)]
     lines = []
     for number, current, new, score, note in rows:
         cells = [
-            number.rjust(widths[0]),
-            current.ljust(widths[1]),
-            new.ljust(widths[2]),
-            score.rjust(widths[3]),
+            _pad(number, widths[0], right=True),
+            _pad(current, widths[1]),
+            _pad(new, widths[2]),
+            _pad(score, widths[3], right=True),
             note,
         ]
         lines.append((" " + GAP.join(cells)).rstrip())
@@ -69,8 +72,8 @@ def render_moves(pairs: list[tuple[str, str]]) -> str:
         (_shorten(_printable(old), MAX_PATH_WIDTH), _shorten(_printable(new), MAX_PATH_WIDTH))
         for old, new in pairs
     ]
-    width = max((len(old) for old, _new in shown), default=0)
-    return "\n".join(f"  {old.ljust(width)}  ->  {new}" for old, new in shown)
+    width = max((display_width(old) for old, _new in shown), default=0)
+    return "\n".join(f"  {_pad(old, width)}  ->  {new}" for old, new in shown)
 
 
 def ordinal(number: int) -> str:
@@ -137,8 +140,29 @@ def _printable(text: str) -> str:
     return "".join(ch if ch.isprintable() else "?" for ch in text)
 
 
+def display_width(text: str) -> int:
+    """Terminal columns ``text`` takes: 2 for wide (CJK, most emoji), 0 for combining marks.
+
+    >>> display_width("lake.jpg"), display_width("名前.webp"), display_width("cafe\u0301")
+    (8, 9, 4)
+    """
+    return sum(_char_width(ch) for ch in text)
+
+
+def _char_width(ch: str) -> int:
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _pad(text: str, width: int, *, right: bool = False) -> str:
+    """Pad ``text`` with spaces to ``width`` columns (on the left if ``right``)."""
+    padding = " " * max(width - display_width(text), 0)
+    return padding + text if right else text + padding
+
+
 def _shorten(text: str, width: int) -> str:
-    """Cut ``text`` to ``width`` characters, keeping its start and end around ``…``.
+    """Cut ``text`` to ``width`` columns, keeping its start and end around ``…``.
 
     The end is kept because it holds the extension and the distinguishing
     part of numbered names.
@@ -146,8 +170,18 @@ def _shorten(text: str, width: int) -> str:
     >>> _shorten("a-very-long-file-name.jpg", 12)
     'a-very…e.jpg'
     """
-    if len(text) <= width:
+    if display_width(text) <= width:
         return text
-    tail = (width - 1) // 2
-    head = width - 1 - tail
-    return text[:head] + ELLIPSIS + text[-tail:]
+    tail_budget = (width - 1) // 2
+    head_budget = width - 1 - tail_budget
+    return _take(text, head_budget) + ELLIPSIS + _take(text[::-1], tail_budget)[::-1]
+
+
+def _take(text: str, budget: int) -> str:
+    """The longest start of ``text`` that fits in ``budget`` columns."""
+    used = 0
+    for index, ch in enumerate(text):
+        used += _char_width(ch)
+        if used > budget:
+            return text[:index]
+    return text

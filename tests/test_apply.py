@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
 import os
+import signal
 from pathlib import Path
 
 import pytest
@@ -40,13 +42,14 @@ def write_files(base: Path, *names: str) -> None:
 
 
 def item(base: Path, source: str, target: str | None, status: str = PLANNED) -> Item:
-    info = (base / source).stat()
+    path = base / source
+    info = path.stat()
     stem = Path(target).stem if target else ""
     return Item(
         source=source,
         size=info.st_size,
         mtime_ns=info.st_mtime_ns,
-        sha256="0" * 64,
+        sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
         status=status,
         candidates=[Candidate(stem, 90)] if target else [],
         chosen_rank=1 if target else None,
@@ -108,8 +111,12 @@ def journal_lines(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def steps_of(path: Path) -> list[str]:
+    return [line["step"] for line in journal_lines(path)[1:]]
+
+
 def crash_after(monkeypatch: pytest.MonkeyPatch, moves_allowed: int) -> None:
-    """Make every file move after the first ``moves_allowed`` raise, like a power cut."""
+    """Make every file move after the first ``moves_allowed`` raise, like a crash."""
     real_move = apply._move_no_replace
     done = []
 
@@ -122,12 +129,26 @@ def crash_after(monkeypatch: pytest.MonkeyPatch, moves_allowed: int) -> None:
     monkeypatch.setattr(apply, "_move_no_replace", move_then_crash)
 
 
+def ctrl_c_after(monkeypatch: pytest.MonkeyPatch, moves_allowed: int) -> None:
+    """Send a real SIGINT to this process right after the first ``moves_allowed`` moves."""
+    real_move = apply._move_no_replace
+    done = []
+
+    def move_then_signal(source: Path, target: Path) -> None:
+        real_move(source, target)
+        done.append(target)
+        if len(done) == moves_allowed:
+            os.kill(os.getpid(), signal.SIGINT)
+
+    monkeypatch.setattr(apply, "_move_no_replace", move_then_signal)
+
+
 # ---------------------------------------------------------------------------
 # rename: the happy paths
 # ---------------------------------------------------------------------------
 
 
-def test_simple_rename_writes_journal(base, state):
+def test_simple_rename_writes_intents_then_steps(base, state):
     write_files(base, "IMG_0042.JPG")
     plan_path = plan_moves(state, base, {"IMG_0042.JPG": "misty-alpine-lake.jpg"})
 
@@ -135,15 +156,17 @@ def test_simple_rename_writes_journal(base, state):
 
     assert code == 0
     assert contents(base) == {"misty-alpine-lake.jpg": "IMG_0042.JPG"}
-    journal = latest_journal(state)
+    journal = latest_journal(state, base)
     assert journal is not None and f"Journal: {journal}" in out
-    header, *steps = journal_lines(journal)
+    header, intent, *steps = journal_lines(journal)
     assert header["format"] == "pictonym-journal" and header["command"] == "rename"
-    assert header["plan"] == str(plan_path)
+    assert header["plan"] == str(plan_path.resolve())
+    assert intent["step"] == "intent" and intent["source"] == "IMG_0042.JPG"
+    assert intent["target"] == "misty-alpine-lake.jpg" and intent["temp"].startswith(".pictonym-tmp-")
+    assert intent["size"] == len("IMG_0042.JPG")
     assert [step["step"] for step in steps] == ["tmp", "final"]
-    assert steps[0]["from"] == "IMG_0042.JPG" and steps[0]["to"].startswith(".pictonym-tmp-")
-    assert steps[1]["to"] == "misty-alpine-lake.jpg"
-    assert "Renamed 1 file." in out and "misty-alpine-lake.jpg" in out
+    assert "1 renamed, 0 unchanged, 0 skipped, 0 failed (1 in the plan)." in out
+    assert f"To reverse: pictonym undo {base}" in out and "--state-dir" not in out
 
 
 def test_swap(base, state):
@@ -175,14 +198,22 @@ def test_case_only_rename(base, state):
     assert contents(base) == {"lake.jpg": "Lake.JPG"}
 
 
-def test_target_that_is_the_source_itself_is_accepted(base):
-    # On a case-insensitive file system, "foo.jpg" *is* "Foo.JPG". A hard link
-    # reproduces "same file under the target's spelling" on any file system.
+def test_target_that_is_the_source_entry_itself_is_accepted(base, monkeypatch):
+    # On a case-insensitive file system the folder lists "Foo.JPG" while the
+    # target is spelt "foo.jpg", and both names lead to the same entry.
     write_files(base, "Foo.JPG")
-    os.link(base / "Foo.JPG", base / "foo.jpg")
-    moves, skipped = apply._validate([item(base, "Foo.JPG", "foo.jpg")], base, allow_new_folders=False)
+    real_lstat = os.lstat
+
+    def case_insensitive_lstat(path, *args, **kwargs):
+        if Path(path).name == "foo.jpg":
+            path = Path(path).with_name("Foo.JPG")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(apply, "_listdir", lambda path: ["Foo.JPG"] if Path(path) == base else [])
+    monkeypatch.setattr(apply.os, "lstat", case_insensitive_lstat)
+    moves, skipped = apply._validate([item(base, "Foo.JPG", "FOO.jpg")], base, allow_new_folders=False)
     assert skipped == {}
-    assert [(move.source, move.target) for move in moves] == [("Foo.JPG", "foo.jpg")]
+    assert [(move.source, move.target) for move in moves] == [("Foo.JPG", "FOO.jpg")]
 
 
 def test_unchanged_and_failed_items_are_left_alone(base, state):
@@ -193,7 +224,8 @@ def test_unchanged_and_failed_items_are_left_alone(base, state):
     code, out = rename(save(state, base, items), base, state)
     assert code == 0
     assert contents(base) == {"lake.jpg": "lake.jpg", "broken.webp": "broken.webp", "pond.jpg": "a.jpg"}
-    assert "1 to rename, 1 unchanged, 1 failed in assess." in out
+    assert "1 to rename, 1 unchanged, 0 skipped, 1 failed in assess (3 in the plan)." in out
+    assert "1 renamed, 1 unchanged, 0 skipped, 1 failed (3 in the plan)." in out
 
 
 def test_target_on_a_file_that_stays_is_skipped(base, state):
@@ -210,9 +242,27 @@ def test_latest_plan_is_used_by_default(base, state):
     plan_moves(state, base, {"a.jpg": "old.jpg"}, name="plan-20261219-101500.json")
     plan_moves(state, base, {"a.jpg": "newest.jpg"}, name="plan-20261219-101500-2.json")
     plan_moves(state, base, {"a.jpg": "older.jpg"}, name="plan-20261218-235959.json")
-    assert latest_plan(state).name == "plan-20261219-101500-2.json"
+    assert latest_plan(state, base).name == "plan-20261219-101500-2.json"
     assert rename(None, base, state)[0] == 0
     assert contents(base) == {"newest.jpg": "a.jpg"}
+
+
+def test_shared_state_dir_picks_the_plan_and_journal_of_each_folder(tmp_path):
+    shared = tmp_path / "pictonym-state"
+    first, second = tmp_path / "first", tmp_path / "second"
+    write_files(first, "a.jpg")
+    write_files(second, "b.jpg")
+    plan_moves(shared, first, {"a.jpg": "lake.jpg"}, name="plan-20261219-100000.json")
+    plan_moves(shared, second, {"b.jpg": "hill.jpg"}, name="plan-20261219-110000.json")
+
+    code, out = rename(None, first, shared)
+    assert code == 0 and contents(first) == {"lake.jpg": "a.jpg"}
+    assert f"To reverse: pictonym undo {first} --state-dir {shared}" in out
+    assert rename(None, second, shared)[0] == 0
+    assert contents(second) == {"hill.jpg": "b.jpg"}
+
+    assert undo(first, shared)[0] == 0
+    assert contents(first) == {"a.jpg": "a.jpg"} and contents(second) == {"hill.jpg": "b.jpg"}
 
 
 def test_moving_into_new_folders_and_undo_removes_them(base, state):
@@ -221,8 +271,8 @@ def test_moving_into_new_folders_and_undo_removes_them(base, state):
 
     assert rename(plan_path, base, state)[0] == 0
     assert contents(base) == {"nature/forest/lake.jpg": "a.jpg", "nature/pond.jpg": "b.jpg"}
-    journal = latest_journal(state)
-    mkdirs = [step["path"] for step in journal_lines(journal) if step.get("step") == "mkdir"]
+    journal = latest_journal(state, base)
+    mkdirs = [line["path"] for line in journal_lines(journal) if line.get("step") == "mkdir"]
     assert mkdirs == ["nature", "nature/forest"]
 
     code, out = undo(base, state)
@@ -230,11 +280,11 @@ def test_moving_into_new_folders_and_undo_removes_them(base, state):
     assert contents(base) == {"a.jpg": "a.jpg", "b.jpg": "b.jpg"}
     assert not (base / "nature").exists()
     assert not journal.exists() and journal.with_name(journal.name + ".undone").exists()
-    assert latest_journal(state) is None
+    assert latest_journal(state, base) is None
     assert "Restored 2 files." in out
     undo_journals = list((state / "journal").glob("undo-*.jsonl"))
     assert len(undo_journals) == 1
-    assert [step.get("step") for step in journal_lines(undo_journals[0])[1:]].count("rmdir") == 2
+    assert steps_of(undo_journals[0]).count("rmdir") == 2
 
 
 def test_undo_keeps_created_folder_that_is_not_empty(base, state):
@@ -245,11 +295,12 @@ def test_undo_keeps_created_folder_that_is_not_empty(base, state):
     assert contents(base) == {"a.jpg": "a.jpg", "nature/notes.txt": "added later"}
 
 
-def test_rename_then_undo_of_a_swap(base, state):
-    write_files(base, "a.jpg", "b.jpg", "c.jpg")
-    rename(plan_moves(state, base, {"a.jpg": "b.jpg", "b.jpg": "a.jpg", "c.jpg": "lake.jpg"}), base, state)
+def test_rename_then_undo_of_a_swap_and_a_chain(base, state):
+    write_files(base, "a.jpg", "b.jpg", "c.jpg", "d.jpg")
+    moves = {"a.jpg": "b.jpg", "b.jpg": "a.jpg", "c.jpg": "d.jpg", "d.jpg": "e.jpg"}
+    rename(plan_moves(state, base, moves), base, state)
     assert undo(base, state)[0] == 0
-    assert contents(base) == {"a.jpg": "a.jpg", "b.jpg": "b.jpg", "c.jpg": "c.jpg"}
+    assert contents(base) == {"a.jpg": "a.jpg", "b.jpg": "b.jpg", "c.jpg": "c.jpg", "d.jpg": "d.jpg"}
     assert find_leftover_temp_files(base) == []
 
 
@@ -258,7 +309,7 @@ def test_rename_then_undo_of_a_swap(base, state):
 # ---------------------------------------------------------------------------
 
 
-def test_stale_file_is_skipped(base, state):
+def test_changed_file_is_skipped_with_a_hint(base, state):
     write_files(base, "a.jpg", "b.jpg")
     plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "pond.jpg"})
     (base / "a.jpg").write_text("edited after assess")
@@ -268,20 +319,49 @@ def test_stale_file_is_skipped(base, state):
     assert code == 3
     assert contents(base) == {"a.jpg": "edited after assess", "pond.jpg": "b.jpg"}
     assert "skipped: changed since assess" in out
+    assert f"1 image changed or missing since assess; run `pictonym assess {base}` again" in out
 
 
-def test_stale_side_of_a_swap_blocks_the_other_side(base, state):
+def test_touched_file_with_same_content_is_renamed(base, state):
+    write_files(base, "a.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg"})
+    os.utime(base / "a.jpg", ns=(1, 1))  # same size and content, new modification time
+    assert rename(plan_path, base, state)[0] == 0
+    assert contents(base) == {"lake.jpg": "a.jpg"}
+
+
+def test_same_size_different_content_is_skipped(base, state):
+    write_files(base, "a.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg"})
+    (base / "a.jpg").write_text("A.JPG")  # same length, other bytes
+    code, out = rename(plan_path, base, state)
+    assert code == 3 and "skipped: changed since assess" in out
+
+
+def test_images_not_in_the_plan_are_counted(base, state):
+    write_files(base, "a.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg"})
+    write_files(base, "new-one.png", "new-two.webp", "notes.txt")
+    code, out = rename(plan_path, base, state, dry_run=True)
+    assert code == 0
+    assert (
+        f"2 images in the folder are not in this plan (added since assess); run `pictonym assess {base}`"
+        in out
+    )
+
+
+def test_changed_side_of_a_swap_blocks_the_other_side(base, state):
     write_files(base, "a.jpg", "b.jpg")
     plan_path = plan_moves(state, base, {"a.jpg": "b.jpg", "b.jpg": "a.jpg"})
-    os.utime(base / "a.jpg", ns=(1, 1))  # same size, different mtime
+    (base / "a.jpg").write_text("A.JPG")
 
     code, out = rename(plan_path, base, state)
 
     assert code == 3
-    assert contents(base) == {"a.jpg": "a.jpg", "b.jpg": "b.jpg"}
+    assert contents(base) == {"a.jpg": "A.JPG", "b.jpg": "b.jpg"}
     assert "skipped: a.jpg already exists" in out
     assert "Nothing to rename." in out
-    assert latest_journal(state) is None
+    assert latest_journal(state, base) is None
 
 
 def test_edited_plan_with_duplicate_target(base, state):
@@ -290,7 +370,36 @@ def test_edited_plan_with_duplicate_target(base, state):
     code, out = rename(plan_path, base, state)
     assert code == 3
     assert contents(base) == {"a.jpg": "a.jpg", "b.jpg": "b.jpg", "pond.jpg": "c.jpg"}
-    assert "same target as" in out
+    assert "same name as" in out
+
+
+def test_targets_with_the_same_stem_clash(base, state):
+    write_files(base, "a.jpg", "b.png")
+    code, out = rename(plan_moves(state, base, {"a.jpg": "lake.jpg", "b.png": "lake.png"}), base, state)
+    assert code == 3
+    assert contents(base) == {"a.jpg": "a.jpg", "b.png": "b.png"}
+
+
+def test_image_with_the_same_stem_blocks_but_other_files_do_not(base, state):
+    write_files(base, "a.jpg", "b.jpg", "lake.PNG", "notes.txt")
+    code, out = rename(plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "notes.jpg"}), base, state)
+    assert code == 3
+    assert contents(base) == {
+        "a.jpg": "a.jpg",
+        "notes.jpg": "b.jpg",
+        "lake.PNG": "lake.PNG",
+        "notes.txt": "notes.txt",
+    }
+    assert "skipped: lake.PNG has the same name" in out
+
+
+def test_symlink_to_the_source_is_not_the_source(base, state):
+    write_files(base, "v.jpg")
+    (base / "fav.jpg").symlink_to("v.jpg")
+    code, out = rename(plan_moves(state, base, {"v.jpg": "fav.jpg"}), base, state)
+    assert code == 3
+    assert (base / "fav.jpg").is_symlink() and (base / "v.jpg").read_text() == "v.jpg"
+    assert "skipped: fav.jpg already exists" in out
 
 
 @pytest.mark.parametrize("target", ["../x.jpg", "sub/../../x.jpg", ".pictonym/x.jpg", ".hidden.jpg", ""])
@@ -360,26 +469,30 @@ def test_new_folder_differing_only_in_case_is_refused(base, state):
     assert "differs only in case" in out
 
 
-def test_other_base_dir_logs_warning_and_continues(base, state, caplog):
+def test_plan_for_another_folder_is_refused(base, state, tmp_path, caplog):
+    other = tmp_path / "other"
+    write_files(other, "a.jpg")
     write_files(base, "a.jpg")
-    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg"}, base_dir="/somewhere/else")
-    with caplog.at_level(logging.WARNING, logger="pictonym.apply"):
+    plan_path = plan_moves(state, other, {"a.jpg": "lake.jpg"})
+    with caplog.at_level(logging.ERROR, logger="pictonym.apply"):
         code, _out = rename(plan_path, base, state)
-    assert code == 0
-    assert contents(base) == {"lake.jpg": "a.jpg"}
-    assert any("/somewhere/else" in record.getMessage() for record in caplog.records)
+    assert code == 1
+    assert contents(base) == {"a.jpg": "a.jpg"} and contents(other) == {"a.jpg": "a.jpg"}
+    assert str(other) in caplog.text and str(base) in caplog.text
 
 
-def test_missing_or_bad_plan_is_an_error(base, state):
-    assert rename(None, base, state)[0] == 1
+def test_missing_or_bad_plan_is_an_error(base, state, caplog):
+    with caplog.at_level(logging.ERROR, logger="pictonym.apply"):
+        assert rename(None, base, state)[0] == 1
+    assert "no plan found" in caplog.text and f"pictonym assess {base}" in caplog.text
     bad = state / "plans" / "plan-20261219-101500.json"
     bad.parent.mkdir(parents=True)
     bad.write_text("{not json")
-    assert rename(bad, base, state)[0] == 1
+    assert rename(None, base, state)[0] == 1  # the newest plan is broken: reported, not skipped
 
 
 # ---------------------------------------------------------------------------
-# rename: confirmation and dry run
+# rename: confirmation, dry run, repeats
 # ---------------------------------------------------------------------------
 
 
@@ -405,7 +518,7 @@ def test_non_tty_without_yes_refuses(base, state, caplog):
         code, _out = rename(plan_path, base, state, yes=False, input_fn=no_input, stdin_isatty=False)
     assert code == 1
     assert contents(base) == {"a.jpg": "a.jpg"}
-    assert any("--yes" in record.getMessage() for record in caplog.records)
+    assert "not a terminal: add --yes" in caplog.text
 
 
 @pytest.mark.parametrize(("answer", "renamed"), [("y", True), ("YES", True), ("n", False), ("", False)])
@@ -423,6 +536,45 @@ def test_prompt_on_a_terminal(base, state, answer, renamed):
     assert prompts == ["Rename 2 files? [y/N] "]
     expected = {"lake.jpg": "a.jpg", "pond.jpg": "b.jpg"} if renamed else {"a.jpg": "a.jpg", "b.jpg": "b.jpg"}
     assert contents(base) == expected
+
+
+def test_ctrl_c_at_the_prompt_changes_nothing(base, state):
+    write_files(base, "a.jpg")
+
+    def interrupted(prompt: str) -> str:
+        raise KeyboardInterrupt
+
+    code, out = rename(
+        plan_moves(state, base, {"a.jpg": "lake.jpg"}),
+        base,
+        state,
+        yes=False,
+        input_fn=interrupted,
+        stdin_isatty=True,
+    )
+    assert code == 130 and "nothing was changed" in out
+    assert contents(base) == {"a.jpg": "a.jpg"}
+
+
+def test_running_rename_twice_says_it_was_applied(base, state, caplog):
+    write_files(base, "a.jpg", "b.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "pond.jpg"})
+    assert rename(plan_path, base, state)[0] == 0
+    with caplog.at_level(logging.WARNING, logger="pictonym.apply"):
+        code, out = rename(None, base, state)
+    assert code == 0
+    assert out.startswith("This plan was already applied at ") and len(out.splitlines()) == 1
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert contents(base) == {"lake.jpg": "a.jpg", "pond.jpg": "b.jpg"}
+
+
+def test_plan_can_be_applied_again_after_undo(base, state):
+    write_files(base, "a.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg"})
+    rename(plan_path, base, state)
+    undo(base, state)
+    assert rename(plan_path, base, state)[0] == 0  # a redo
+    assert contents(base) == {"lake.jpg": "a.jpg"}
 
 
 # ---------------------------------------------------------------------------
@@ -446,9 +598,22 @@ def test_target_appearing_mid_run_fails_only_that_item(base, state, monkeypatch)
     assert code == 3
     assert contents(base) == {"a.jpg": "a.jpg", "lake.jpg": "intruder", "pond.jpg": "b.jpg"}
     assert find_leftover_temp_files(base) == []
-    assert "Renamed 1 of 2 files; 1 failed" in out
-    steps = [step["step"] for step in journal_lines(latest_journal(state))[1:]]
-    assert steps == ["tmp", "tmp", "back", "final"]
+    assert "1 renamed, 0 unchanged, 0 skipped, 1 failed (2 in the plan)." in out
+    assert steps_of(latest_journal(state, base)) == ["intent", "intent", "tmp", "tmp", "back", "final"]
+
+
+def test_file_deleted_while_the_prompt_waits_fails_only_that_item(base, state):
+    write_files(base, "a.jpg", "b.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "pond.jpg"})
+
+    def delete_then_answer(prompt: str) -> str:
+        (base / "b.jpg").unlink()
+        return "y"
+
+    code, out = rename(plan_path, base, state, yes=False, input_fn=delete_then_answer, stdin_isatty=True)
+    assert code == 3
+    assert contents(base) == {"lake.jpg": "a.jpg"}
+    assert "1 renamed, 0 unchanged, 0 skipped, 1 failed (2 in the plan)." in out
 
 
 def test_move_no_replace_never_overwrites(tmp_path):
@@ -472,6 +637,59 @@ def test_move_no_replace_without_hard_links(tmp_path, monkeypatch):
         apply._move_no_replace(tmp_path / "c", tmp_path / "b")
 
 
+@pytest.mark.parametrize("moves_before_ctrl_c", [1, 4, 6])
+def test_ctrl_c_during_rename_puts_everything_back(base, state, monkeypatch, caplog, moves_before_ctrl_c):
+    write_files(base, "a.jpg", "b.jpg", "c.jpg", "d.jpg")
+    moves = {"a.jpg": "b.jpg", "b.jpg": "c.jpg", "c.jpg": "a.jpg", "d.jpg": "nature/lake.jpg"}
+    plan_path = plan_moves(state, base, moves)
+    ctrl_c_after(monkeypatch, moves_before_ctrl_c)
+
+    with caplog.at_level(logging.WARNING, logger="pictonym.apply"):
+        code, _out = rename(plan_path, base, state)
+
+    assert code == 130
+    assert contents(base) == {"a.jpg": "a.jpg", "b.jpg": "b.jpg", "c.jpg": "c.jpg", "d.jpg": "d.jpg"}
+    assert find_leftover_temp_files(base) == [] and not (base / "nature").exists()
+    assert "Interrupted: every file is back under its old name" in caplog.text
+    assert latest_journal(state, base) is None  # nothing left to undo
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_ctrl_c_between_link_and_unlink_waits_for_the_move(base, state, monkeypatch):
+    write_files(base, "a.jpg", "b.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "pond.jpg"})
+    real_link = os.link
+    calls = []
+
+    def link_then_signal(source, target, *args, **kwargs):
+        real_link(source, target, *args, **kwargs)
+        calls.append(target)
+        if len(calls) == 3:  # in the middle of the first final move
+            os.kill(os.getpid(), signal.SIGINT)
+
+    monkeypatch.setattr(apply.os, "link", link_then_signal)
+    code, _out = rename(plan_path, base, state)
+    assert code == 130
+    assert contents(base) == {"a.jpg": "a.jpg", "b.jpg": "b.jpg"}
+    assert find_leftover_temp_files(base) == []
+    # The interrupted move finished and was journaled before the roll-back,
+    # so no extra link had to be cleaned up.
+    journal = next((state / "journal").glob("rename-*.jsonl.undone"))
+    steps = steps_of(journal)
+    assert steps[: steps.index("final") + 1] == ["intent", "intent", "tmp", "tmp", "final"]
+    assert "unlink" not in steps
+
+
+def test_interrupt_guard_holds_ctrl_c_until_checked():
+    with apply._InterruptGuard() as guard:
+        os.kill(os.getpid(), signal.SIGINT)
+        assert guard.pending  # no KeyboardInterrupt yet
+        with pytest.raises(KeyboardInterrupt):
+            guard.check()
+        guard.check()  # only once
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
 def test_crash_in_the_middle_then_undo_restores_originals(base, state, monkeypatch):
     write_files(base, "a.jpg", "b.jpg", "c.jpg", "d.jpg")
     plan_path = plan_moves(
@@ -493,8 +711,47 @@ def test_crash_in_the_middle_then_undo_restores_originals(base, state, monkeypat
     assert not (base / "nature").exists()
 
 
+def test_kill_between_link_and_unlink_leaves_an_extra_link_that_undo_removes(base, state, monkeypatch):
+    # kill -9 after os.link(temp, target) but before os.unlink(temp): the
+    # file has two names and the journal has no "final" line.
+    write_files(base, "a.jpg", "b.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "b.jpg", "b.jpg": "pond.jpg"})
+    real_unlink = os.unlink
+    calls = []
+
+    def unlink_then_die(path, *args, **kwargs):
+        calls.append(path)
+        if len(calls) == 3:
+            raise SystemExit("killed")
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(apply.os, "unlink", unlink_then_die)
+    with pytest.raises(SystemExit):
+        rename(plan_path, base, state)
+    monkeypatch.undo()
+    assert (base / "b.jpg").stat().st_nlink == 2  # the target and the temporary name
+
+    code, out = undo(base, state)
+    assert code == 0, out
+    assert contents(base) == {"a.jpg": "a.jpg", "b.jpg": "b.jpg"}
+    assert (base / "a.jpg").stat().st_nlink == 1
+    assert find_leftover_temp_files(base) == []
+    assert latest_journal(state, base) is None
+
+
+def test_crash_after_ctrl_c_roll_back_can_still_be_undone(base, state, monkeypatch):
+    write_files(base, "a.jpg", "b.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "b.jpg", "b.jpg": "a.jpg"})
+    crash_after(monkeypatch, 3)
+    with pytest.raises(RuntimeError):
+        rename(plan_path, base, state)
+    monkeypatch.undo()
+    assert undo(base, state)[0] == 0
+    assert contents(base) == {"a.jpg": "a.jpg", "b.jpg": "b.jpg"}
+
+
 def test_rename_warns_about_leftovers_from_an_interrupted_run(base, state, monkeypatch, caplog):
-    write_files(base, "a.jpg", "b.jpg", "sub/c.jpg")
+    write_files(base, "a.jpg", "b.jpg")
     crash_after(monkeypatch, 1)
     with pytest.raises(RuntimeError):
         rename(plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "pond.jpg"}), base, state)
@@ -509,6 +766,18 @@ def test_rename_warns_about_leftovers_from_an_interrupted_run(base, state, monke
         record.getMessage() for record in caplog.records if "interrupted rename" in record.getMessage()
     ]
     assert len(warnings) == 1 and "pictonym undo" in warnings[0] and leftovers[0].name in warnings[0]
+
+
+def test_rerunning_an_interrupted_plan_points_to_undo(base, state, monkeypatch, caplog):
+    write_files(base, "a.jpg", "b.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "pond.jpg"})
+    crash_after(monkeypatch, 1)
+    with pytest.raises(RuntimeError):
+        rename(plan_path, base, state)
+    monkeypatch.undo()
+    with caplog.at_level(logging.ERROR, logger="pictonym.apply"):
+        assert rename(plan_path, base, state)[0] == 1
+    assert "was interrupted" in caplog.text and f"pictonym undo {base}" in caplog.text
 
 
 def test_find_leftover_temp_files_skips_hidden_folders(base):
@@ -529,7 +798,7 @@ def test_find_leftover_temp_files_skips_hidden_folders(base):
 def test_damaged_last_journal_line_is_ignored(base, state):
     write_files(base, "a.jpg")
     rename(plan_moves(state, base, {"a.jpg": "lake.jpg"}), base, state)
-    journal = latest_journal(state)
+    journal = latest_journal(state, base)
     with journal.open("a") as handle:
         handle.write('{"step": "fin')  # a crash while writing the next line
     assert undo(base, state)[0] == 0
@@ -541,16 +810,30 @@ def test_damaged_last_journal_line_is_ignored(base, state):
 # ---------------------------------------------------------------------------
 
 
-def test_undo_without_journal_is_an_error(base, state):
-    assert undo(base, state)[0] == 1
+def test_undo_with_nothing_to_undo(base, state):
+    code, out = undo(base, state)
+    assert code == 0 and out == f"Nothing to undo in {base}.\n"
 
 
-def test_undo_twice_finds_nothing_the_second_time(base, state):
+def test_undo_twice_says_already_undone(base, state):
     write_files(base, "a.jpg")
     rename(plan_moves(state, base, {"a.jpg": "lake.jpg"}), base, state)
     assert undo(base, state)[0] == 0
-    assert undo(base, state)[0] == 1
+    code, out = undo(base, state)
+    assert code == 0 and out.startswith("Already undone")
     assert contents(base) == {"a.jpg": "a.jpg"}
+
+
+def test_several_renames_are_undone_newest_first(base, state):
+    write_files(base, "a.jpg")
+    rename(plan_moves(state, base, {"a.jpg": "lake.jpg"}, name="plan-20261219-100000.json"), base, state)
+    second = save(state, base, [item(base, "lake.jpg", "misty_lake.jpg")], name="plan-20261219-110000.json")
+    rename(second, base, state)
+    assert undo(base, state)[0] == 0
+    assert contents(base) == {"lake.jpg": "a.jpg"}
+    assert undo(base, state)[0] == 0
+    assert contents(base) == {"a.jpg": "a.jpg"}
+    assert undo(base, state)[0] == 0
 
 
 def test_undo_non_tty_without_yes_refuses(base, state):
@@ -559,7 +842,7 @@ def test_undo_non_tty_without_yes_refuses(base, state):
     code, _out = undo(base, state, yes=False, stdin_isatty=False)
     assert code == 1
     assert contents(base) == {"lake.jpg": "a.jpg"}
-    assert latest_journal(state) is not None
+    assert latest_journal(state, base) is not None
 
 
 def test_undo_prompt_lists_moves(base, state):
@@ -577,48 +860,65 @@ def test_undo_prompt_lists_moves(base, state):
     assert "lake.jpg  ->  a.jpg" in out
 
 
-def test_undo_skips_problem_files_never_overwrites_and_can_be_retried(base, state):
-    write_files(base, "a.jpg", "b.jpg", "c.jpg")
-    rename(
-        plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "pond.jpg", "c.jpg": "hill.jpg"}),
-        base,
-        state,
-    )
-    journal = latest_journal(state)
-    (base / "lake.jpg").rename(base / "renamed-by-hand.jpg")  # the user moved it
-    (base / "b.jpg").write_text("new file with the old name")  # the old name is taken
+def test_undo_after_the_user_changed_things(base, state):
+    # Scenario: one file renamed by hand, one deleted, one replaced, and a new
+    # file created under an original name.
+    write_files(base, "a.jpg", "b.jpg", "c.jpg", "IMG_0042.JPG", "e.jpg")
+    moves = {"a.jpg": "lake.jpg", "b.jpg": "pond.jpg", "c.jpg": "hill.jpg", "IMG_0042.JPG": "sky.jpg"}
+    moves["e.jpg"] = "road.jpg"
+    rename(plan_moves(state, base, moves), base, state)
+    (base / "lake.jpg").rename(base / "renamed-by-hand.jpg")
+    (base / "pond.jpg").unlink()
+    (base / "hill.jpg").write_text("someone else's picture")
+    (base / "IMG_0042.JPG").write_text("a new file with an original name")
 
     code, out = undo(base, state)
 
     assert code == 3
     assert contents(base) == {
         "renamed-by-hand.jpg": "a.jpg",
-        "b.jpg": "new file with the old name",
-        "pond.jpg": "b.jpg",  # stays under its visible name, never at a temporary one
-        "c.jpg": "c.jpg",
+        "hill.jpg": "someone else's picture",
+        "IMG_0042.JPG": "a new file with an original name",
+        "sky.jpg": "IMG_0042.JPG",  # visible under its new name, never at a temporary one
+        "e.jpg": "e.jpg",
     }
     assert find_leftover_temp_files(base) == []
-    assert "Restored 1 file." in out and "2 files could not be restored" in out
-    assert latest_journal(state) == journal  # still active, so undo can be run again
+    assert "Restored 1 file." in out and "1 file could not be restored" in out
+    journal = latest_journal(state, base)
+    assert journal is not None  # still active: the taken name can be fixed
 
-    # The user fixes both problems and runs undo again; c.jpg is recognised as already back.
-    (base / "b.jpg").rename(base / "kept-elsewhere.jpg")
-    (base / "renamed-by-hand.jpg").rename(base / "lake.jpg")
+    # The user moves the new file away; undo again finishes, skipping the files they changed.
+    (base / "IMG_0042.JPG").rename(base / "kept.jpg")
     code, out = undo(base, state)
-    assert code == 0, out
-    assert contents(base) == {
-        "a.jpg": "a.jpg",
-        "b.jpg": "b.jpg",
-        "c.jpg": "c.jpg",
-        "kept-elsewhere.jpg": "new file with the old name",
-    }
-    assert latest_journal(state) is None
+    assert code == 3
+    assert "Partly undone: 3 files had changed or been deleted" in out
+    assert contents(base)["IMG_0042.JPG"] == "IMG_0042.JPG"
+    assert latest_journal(state, base) is None  # done, so it cannot block older journals
+
+
+def test_undo_refuses_an_undo_journal_and_another_folders_journal(base, state, tmp_path, caplog):
+    write_files(base, "a.jpg")
+    rename(plan_moves(state, base, {"a.jpg": "lake.jpg"}), base, state)
+    rename_journal = latest_journal(state, base)
+    undo(base, state)
+    undo_journal = next((state / "journal").glob("undo-*.jsonl"))
+    with caplog.at_level(logging.ERROR, logger="pictonym.apply"):
+        assert undo(base, state, undo_journal)[0] == 1
+    assert "not a rename journal" in caplog.text
+
+    other = tmp_path / "other"
+    other.mkdir()
+    done = rename_journal.with_name(rename_journal.name + ".undone")
+    assert undo(other, state, done)[0] == 1
+    assert str(other) in caplog.text and str(base) in caplog.text
 
 
 def test_damaged_or_foreign_journal_is_refused(base, state):
     folder = state / "journal"
     folder.mkdir(parents=True)
-    header = json.dumps({"format": "pictonym-journal", "version": 1})
+    header = json.dumps(
+        {"format": "pictonym-journal", "version": 1, "command": "rename", "base_dir": str(base)}
+    )
     middle = folder / "rename-20261219-102000.jsonl"
     middle.write_text(header + "\n{broken\n" + json.dumps({"step": "tmp", "from": "a", "to": "b"}) + "\n")
     assert undo(base, state, middle)[0] == 1

@@ -144,3 +144,28 @@ def test_render_moves_aligns_arrows():
         "  nature/forest-path.jpg  ->  IMG_1.JPG",
     ]
     assert render_moves([]) == ""
+
+
+def test_wide_and_combining_characters_keep_columns_aligned():
+    items = [
+        make_item("名前.webp", "lake.webp", [("lake", 90)]),
+        make_item("\U0001f305 sunrise.png", "sunrise.png", [("sunrise", 80)]),
+        make_item("cafe\u0301.jpg", "cafe.jpg", [("cafe", 70)]),  # decomposed é
+        make_item("plain.jpg", "plain-name.jpg", [("plain-name", 60)]),
+    ]
+    # CJK characters and this emoji take two terminal columns, the combining accent none.
+    assert render_table(items).splitlines()[1:] == [
+        " 1  名前.webp       lake.webp          90",
+        " 2  \U0001f305 sunrise.png  sunrise.png        80",
+        " 3  cafe\u0301.jpg        cafe.jpg           70",
+        " 4  plain.jpg       plain-name.jpg     60",
+    ]
+
+
+def test_wide_names_are_shortened_by_display_width():
+    from pictonym.table import MAX_PATH_WIDTH, display_width
+
+    items = [make_item("名" * 60 + ".jpg", "lake.jpg", [("lake", 90)])]
+    current = render_table(items).splitlines()[1].split("  ")[1]
+    assert "…" in current and current.endswith(".jpg")
+    assert display_width(current) <= MAX_PATH_WIDTH
