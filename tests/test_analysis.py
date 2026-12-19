@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import time
 from pathlib import Path
 
 import pytest
@@ -63,6 +64,33 @@ def test_extract_prefers_the_object_with_candidates():
     text = 'Plan: {"step": 1}\nAnswer: {"candidates": ["red fox"]}'
     assert extract_json_object(text) == {"candidates": ["red fox"]}
     assert extract_json_object('{"step": 1} {"step": 2}') == {"step": 1}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{" * 200_000,
+        '{"a":' * 40_000,
+        '{"a": [' + "[" * 100_000,
+        "<think>" * 50_000,
+        '{"a": "' + "{x" * 100_000,
+    ],
+)
+def test_extract_is_fast_on_garbage(text):
+    started = time.perf_counter()
+    with pytest.raises(ParseError):
+        extract_json_object(text)
+    assert time.perf_counter() - started < 1.0
+
+
+def test_extract_reports_a_cut_off_answer():
+    with pytest.raises(ParseError, match="cut off"):
+        extract_json_object('{"candidates": [{"name": "red fox", "rationale": "Subject plus')
+
+
+def test_extract_ignores_think_blocks_but_keeps_an_unclosed_one():
+    assert extract_json_object('<THINK>{"candidates": 0}</think><think>x</think>{"a": 1}') == {"a": 1}
+    assert extract_json_object('<think>{"a": 2}') == {"a": 2}
 
 
 @pytest.mark.parametrize(

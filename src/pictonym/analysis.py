@@ -41,7 +41,10 @@ CATEGORY_WORDS = 2
 NO_CATEGORY = frozenset({"", "none", "null", "n a"})
 
 _FENCE = re.compile(r"```[A-Za-z0-9_-]*")
-_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_TAG = re.compile(r"<(/?)think>", re.IGNORECASE)
+_DECODER = json.JSONDecoder()
+# Most "{" positions tried when looking for the answer object (bounds the work on garbage).
+MAX_JSON_STARTS = 200
 
 
 class ParseError(ValueError):
@@ -78,34 +81,35 @@ class Assessment:
 def extract_json_object(text: str) -> dict[str, Any]:
     """Return the answer object in ``text``; raise :class:`ParseError` if there is none.
 
-    Every complete ``{...}`` in the text is tried in order. The first object
-    that has a ``candidates`` key wins; failing that, the first object at
-    all (so the error message can say what is missing). A stray ``{`` in
-    prose before or after the answer does no harm.
+    JSON is decoded at each ``{`` in order. The first object that has a
+    ``candidates`` key wins; failing that, the first object at all (so the
+    error message can say what is missing). A stray ``{`` in prose does no
+    harm. Runs in about linear time: a failed decode stops at the first bad
+    character, a decoded object is skipped as a whole, and at most
+    :data:`MAX_JSON_STARTS` positions are tried.
     """
-    text = _THINK_BLOCK.sub("", text)
-    text = _FENCE.sub("", text)
+    text = _FENCE.sub("", _strip_think_blocks(text))
     first_object: dict[str, Any] | None = None
     cut_off = False
     start = text.find("{")
-    while start != -1:
-        end = _matching_brace(text, start)
-        if end is None:  # a stray "{", or an answer that was cut off
-            cut_off = True
+    for _ in range(MAX_JSON_STARTS):
+        if start == -1:
+            break
+        try:
+            data, end = _DECODER.raw_decode(text, start)
+        except json.JSONDecodeError as exc:
+            # Failing at the very end, or inside a string that never ends, means the answer was cut off.
+            cut_off = cut_off or exc.msg.startswith("Unterminated string") or not text[exc.pos :].strip()
             start = text.find("{", start + 1)
             continue
-        try:
-            data = json.loads(text[start : end + 1])
-        except json.JSONDecodeError:
-            data = None
-        if isinstance(data, dict):
-            if "candidates" in data:
-                return data
-            if first_object is None:
-                first_object = data
-            start = text.find("{", end + 1)  # skip the objects nested inside this one
-        else:
+        except RecursionError:  # absurdly deep nesting
             start = text.find("{", start + 1)
+            continue
+        if "candidates" in data:
+            return data
+        if first_object is None:
+            first_object = data
+        start = text.find("{", end)  # skip the objects nested inside this one
     if first_object is not None:
         return first_object
     if cut_off:
@@ -113,29 +117,20 @@ def extract_json_object(text: str) -> dict[str, Any]:
     raise ParseError("no JSON object in the answer")
 
 
-def _matching_brace(text: str, start: int) -> int | None:
-    """Index of the ``}`` that closes the ``{`` at ``start`` (strings are respected), or None."""
-    depth = 0
-    in_string = False
-    escaped = False
-    for index in range(start, len(text)):
-        char = text[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-        elif char == '"':
-            in_string = True
-        elif char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return index
-    return None
+def _strip_think_blocks(text: str) -> str:
+    """Remove ``<think>...</think>`` blocks (an unclosed ``<think>`` is kept), in one pass."""
+    kept: list[str] = []
+    position = 0
+    open_at: int | None = None
+    for tag in _THINK_TAG.finditer(text):
+        if tag.group(1) == "" and open_at is None:  # <think>
+            kept.append(text[position : tag.start()])
+            open_at = tag.start()
+        elif tag.group(1) == "/" and open_at is not None:  # </think>
+            position = tag.end()
+            open_at = None
+    kept.append(text[position:] if open_at is None else text[open_at:])
+    return "".join(kept)
 
 
 def _score(value: Any) -> int | None:
