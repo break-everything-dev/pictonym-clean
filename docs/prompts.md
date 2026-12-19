@@ -74,8 +74,10 @@ habits help them too.
   per name slowed every image noticeably. Keep the instruction short and
   explicit.
 * **Scores from small models are bunched.** Even with a rubric, a 2B model
-  gave most names 85–92. They still rank names within one image sensibly,
-  and that ranking is what the clash solver mostly relies on.
+  gave most names 85–92, often 90 for all three. A 4B model spread them
+  (typically 95/85/75) and kept to the rationale length. Small models still
+  rank a top name sensibly, but their alternatives are worth less in a
+  clash.
 
 ## Changing the built-in prompts
 

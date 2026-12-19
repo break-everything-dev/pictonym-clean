@@ -21,15 +21,15 @@ thinking off, but the instruct variants are faster and more predictable.
 
 | Memory free for the model | Model | Download | Notes |
 | --- | --- | --- | --- |
-| 3–4 GB | `qwen3-vl:2b-instruct` | 1.9 GB | Tested. Good names for obvious subjects; scores bunched around 85–92; long rationales. Fine on a CPU. |
-| 4–6 GB | `qwen3-vl:4b-instruct` | 3.3 GB | Tested. More specific than 2B. A good default if you're unsure. |
+| 3–4 GB | `qwen3-vl:2b-instruct` | 1.9 GB | Tested on 30 free stock photos: 28 good names. But its scores are bunched (often 90/90/90), its alternatives are sometimes near-duplicates, and it reads logos too readily. Usable on a CPU. |
+| 4–6 GB | `qwen3-vl:4b-instruct` | 3.3 GB | Tested on 6 of the same photos: slightly more specific names than 2B, genuinely different alternatives, well-spread scores (95/85/75) and short rationales, so clashes are settled on real differences. About twice as slow as 2B. |
 | 8 GB | `qwen3-vl:8b-instruct` | 6.2 GB | Not tested by us yet. Widely recommended as the strongest vision model in this size class. |
 | 8 GB | `gemma4:e4b` | 6.6 GB | Not tested by us yet. |
 | 12 GB and up | `gemma4:12b` | 7.7 GB | Not tested by us yet. |
 | 24 GB and up | `qwen3-vl:30b-a3b-instruct` | 20 GB | Not tested by us yet. |
 
-"Tested" means we ran Pictonym's prompts on a varied set of stock photos and
-judged the names by eye. Please send results for the others (see below).
+"Tested" means we ran Pictonym's prompts on varied stock photos, on a CPU,
+and judged the names by eye against the images. Please send results for the others (see below).
 Models come and go quickly: anything tagged `vision` in the
 [Ollama library](https://ollama.com/search?c=vision) is worth a try.
 
