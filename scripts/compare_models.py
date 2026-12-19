@@ -8,7 +8,7 @@ never changed: plans, cache and logs go to the output folder.
     python scripts/compare_models.py ~/Pictures/test-set \\
         --models qwen3-vl:4b-instruct gemma4:e4b --out compare-out
 
-Extra arguments after `--` are passed to every `pictonym assess` call, for
+Arguments after `--` are passed to every `pictonym assess` call, for
 example `-- --backend openai --url http://localhost:8080/v1`.
 """
 
@@ -35,9 +35,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("folder", type=Path, help="folder of test images (left unchanged)")
     parser.add_argument("--models", nargs="+", required=True, help="model names to compare")
     parser.add_argument("--out", type=Path, default=Path("compare-out"), help="where results go")
-    parser.add_argument("extra", nargs=argparse.REMAINDER, help="-- then extra options for assess")
+    # Everything after "--" goes to `pictonym assess` untouched. Split it off by
+    # hand: an argparse REMAINDER positional would swallow --models as well.
+    argv = sys.argv[1:] if argv is None else argv
+    extra: list[str] = []
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, extra = argv[:cut], argv[cut + 1 :]
     args = parser.parse_args(argv)
-    extra = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
 
     args.out.mkdir(parents=True, exist_ok=True)
     plans: list[Path] = []
