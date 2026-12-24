@@ -270,6 +270,12 @@ def _add_assess_options(parser: argparse.ArgumentParser) -> None:
         help="ask the model again even for cached images (new answers are still cached)",
     )
     add(
+        "--cache",
+        dest="no_cache",
+        action="store_false",
+        help="reuse cached answers (the default; overrides the config file)",
+    )
+    add(
         "--plan",
         type=Path,
         metavar="PATH",

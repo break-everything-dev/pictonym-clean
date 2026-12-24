@@ -163,7 +163,9 @@ model = "qwen3-vl:4b-instruct"
 style = "kebab"
 ```
 
-The command line wins over the config file.
+The command line wins over the config file; every on/off option has a form
+for each direction (`--organize` and `--no-organize`, `--no-cache` and
+`--cache`).
 
 ## Where things are kept
 

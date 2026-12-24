@@ -18,7 +18,7 @@ from PIL import Image
 
 from pictonym import __version__, apply, cli
 from pictonym.backends.base import BackendError
-from pictonym.config import Settings
+from pictonym.config import ASSESS_OPTIONS, Settings
 from pictonym.constants import EXIT_ERROR, EXIT_OK, EXIT_PARTIAL, EXIT_USAGE
 from pictonym.plan import FAILED, PLANNED, load_plan
 
@@ -575,3 +575,31 @@ def test_unexpected_error_details_are_kept(folder, monkeypatch, capsys):
     [log_file] = (folder / ".pictonym" / "logs").iterdir()
     assert str(log_file) in capsys.readouterr().err
     assert "Traceback" in log_file.read_text(encoding="utf-8")
+
+
+def test_every_config_switch_can_be_turned_on_and_off_on_the_command_line():
+    parser = cli.build_parser()
+    switches = {name for name, option in ASSESS_OPTIONS.items() if option.kind is bool}
+    seen: dict[str, set[bool]] = {name: set() for name in switches}
+    for option in (
+        "--recursive", "--no-recursive", "--organize", "--no-organize",
+        "--no-new-folders", "--new-folders", "--no-cache", "--cache",
+    ):  # fmt: skip
+        args = vars(parser.parse_args(["assess", "x", option]))
+        for name in switches:
+            if args[name] is not None:
+                seen[name].add(args[name])
+    assert all(values == {True, False} for values in seen.values()), seen
+
+
+def test_cache_option_overrides_the_config_file(folder, use_stub, tmp_path):
+    stub = use_stub(StubBackend())
+    config = tmp_path / "config.toml"
+    config.write_text('model = "m"\nno_cache = true\n')
+    command = ["assess", str(folder), "--config", str(config)]
+    cli.main(command)
+    asked = len(stub.seen)
+    cli.main([*command, "--cache"])
+    assert len(stub.seen) == asked
+    cli.main(command)
+    assert len(stub.seen) == 2 * asked

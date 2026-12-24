@@ -69,7 +69,7 @@ Common options: `--state-dir PATH` (default `FOLDER/.pictonym`),
 | `--timeout SEC` | 300 | Per-request timeout |
 | `--temperature T` | 0.2 | Sampling temperature |
 | `--prompt-dir PATH` | built-in | Folder with `system.txt` / `naming.txt` overrides |
-| `--no-cache` | off | Ignore cached model answers (still writes new ones) |
+| `--no-cache` / `--cache` | off | Ignore cached model answers (still writes new ones) |
 | `--plan PATH` | `STATE/plans/plan-<timestamp>.json` | Where to write the plan |
 
 Defaults per backend:
@@ -94,7 +94,8 @@ option names with dashes turned into underscores (`backend = "ollama"`,
 `model = "..."`, `max_words = 3`). Precedence: command line > config file >
 built-in default. Unknown keys produce a warning, not an error. `url`,
 `model` and `api_key_env` belong to the `backend` the file names and are ignored
-with another `--backend` on the command line.
+with another `--backend` on the command line. Every on/off key can be set both
+ways on the command line.
 
 Exit codes: `0` success; `1` runtime error (backend unreachable, invalid
 plan...); `2` usage error (command line, config file, prompt templates);
