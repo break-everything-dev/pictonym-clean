@@ -47,12 +47,13 @@ pictonym --version
 ```
 
 Common options: `--state-dir PATH` (default `FOLDER/.pictonym`),
-`-v/--verbose` (debug on the console), `-q/--quiet`, `--config PATH`.
+`-v/--verbose` (debug on the console), `-q/--quiet`.
 
 `assess` options:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
+| `--config PATH` | see below | Config file |
 | `--backend {ollama,openai,anthropic}` | `ollama` | Which API to call |
 | `--model NAME` | per backend (see below) | Model name |
 | `--url URL` | per backend | Server/base URL |
@@ -95,7 +96,8 @@ option names with dashes turned into underscores (`backend = "ollama"`,
 built-in default. Unknown keys produce a warning, not an error. `url`,
 `model` and `api_key_env` belong to the `backend` the file names and are ignored
 with another `--backend` on the command line. Every on/off key can be set both
-ways on the command line.
+ways on the command line. `rename` and `undo` still accept `--config`, with a
+warning that it does nothing.
 
 Exit codes: `0` success; `1` runtime error (backend unreachable, invalid
 plan...); `2` usage error (command line, config file, prompt templates);

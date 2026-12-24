@@ -60,6 +60,17 @@ MAX_BACKEND_FAILURES_IN_A_ROW = 5
 # Defaults shown in --help (the real defaults live in config.Settings).
 _DEFAULTS = Settings(command="assess", folder=Path("."), state_dir=Path("."))
 
+
+def _short_path(path: Path) -> str:
+    """``path`` with the home folder as ``~``, so that help text can be pasted anywhere."""
+    try:
+        return str(Path("~") / path.relative_to(Path.home()))
+    except (ValueError, RuntimeError):  # not below the home folder, or there is none
+        return str(path)
+
+
+_CONFIG_PATH_SHOWN = _short_path(default_config_path())
+
 # --------------------------------------------------------------------------- argument parsing
 
 MAIN_DESCRIPTION = """\
@@ -83,7 +94,7 @@ files:
   FOLDER/{STATE_DIR_NAME}/journal/   rename journals, used by undo
   FOLDER/{STATE_DIR_NAME}/logs/      one log file per run
   FOLDER/{STATE_DIR_NAME}/{CACHE_FILE_NAME}  cached model answers (reruns resume and reuse them)
-  config file: {default_config_path()}
+  config file: {_CONFIG_PATH_SHOWN}
                keys are the long assess options, e.g. model = "qwen3-vl:4b-instruct", max_words = 3
 
 exit codes:
@@ -151,7 +162,7 @@ def _all_long_options(parser: argparse.ArgumentParser) -> list[str]:
     return sorted(found)
 
 
-def _add_common_options(parser: argparse.ArgumentParser) -> None:
+def _add_common_options(parser: argparse.ArgumentParser, *, reads_config: bool = False) -> None:
     parser.add_argument("folder", type=Path, metavar="FOLDER", help="the folder that holds the images")
     parser.add_argument(
         "--state-dir",
@@ -170,7 +181,10 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         "--config",
         type=Path,
         metavar="PATH",
-        help=f"config file (default: {default_config_path()}, if it exists)",
+        # Still accepted by rename and undo (with a warning), but not advertised there.
+        help=f"config file (default: {_CONFIG_PATH_SHOWN}, if it exists)"
+        if reads_config
+        else argparse.SUPPRESS,
     )
 
 
@@ -231,7 +245,8 @@ def _add_assess_options(parser: argparse.ArgumentParser) -> None:
         "--suffix-penalty",
         type=cli_type("suffix_penalty"),
         metavar="N",
-        help=f"points a numbered duplicate (name-2) loses against the top name (default: {d.suffix_penalty})",
+        help="points of score an image may lose to avoid a numbered name such as lake-2, 0-100 (default: "
+        f"{d.suffix_penalty}); higher: fewer numbered names but more second choices, lower: the opposite",
     )
     add(
         "--max-side",
@@ -255,7 +270,8 @@ def _add_assess_options(parser: argparse.ArgumentParser) -> None:
         "--temperature",
         type=cli_type("temperature"),
         metavar="T",
-        help=f"sampling temperature (default: {d.temperature:g})",
+        help=f"how freely the model words its answers, 0-2 (default: {d.temperature:g}); near 0: the most "
+        "likely names, much the same every time, higher: more varied but less reliable names",
     )
     add(
         "--prompt-dir",
@@ -300,7 +316,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=ASSESS_EPILOG,
         formatter_class=formatter,
     )
-    _add_common_options(assess)
+    _add_common_options(assess, reads_config=True)
     _add_assess_options(assess)
 
     rename = commands.add_parser(
@@ -400,7 +416,7 @@ def _run_command(
             # so a broken config file cannot block them.
             config_values = load_config(args.config) if command == "assess" else {}
             if command != "assess" and args.config is not None:
-                log.debug("%s does not use a config file; ignoring --config", command)
+                log.warning("--config has no effect on %s: only assess reads a config file", command)
             cli_values = {key: value for key, value in vars(args).items() if key != "command"}
             cli_values.update(folder=folder, state_dir=state_dir)
             settings = build_settings(command, cli_values, config_values)

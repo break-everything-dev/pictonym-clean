@@ -130,6 +130,7 @@ Useful `assess` options (see `pictonym assess --help` for all):
 | `--recursive` | off | include subfolders |
 | `--organize` | off | also move images into theme folders |
 | `--no-new-folders` | off | with `--organize`: only use folders that exist |
+| `--suffix-penalty` | 25 | higher: fewer numbered names, more second choices |
 | `--style` | `kebab` | `misty-lake`, `misty_lake` or `Misty Lake` |
 | `--max-words` | 3 | words per name |
 | `--candidates` | 3 | names proposed per image |

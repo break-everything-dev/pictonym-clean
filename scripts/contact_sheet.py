@@ -110,7 +110,14 @@ ol {{ margin: .3rem 0; padding-left: 1.2rem; }}
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("plans", nargs="+", type=Path, help="plan files written by `pictonym assess`")
-    parser.add_argument("-o", "--output", type=Path, default=Path("contact-sheet.html"))
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=Path("contact-sheet.html"),
+        metavar="PATH",
+        help="the HTML page to write (default: contact-sheet.html in the current folder)",
+    )
     args = parser.parse_args(argv)
     plans = [json.loads(path.read_text(encoding="utf-8")) for path in args.plans]
     args.output.write_text(build_page(plans), encoding="utf-8")

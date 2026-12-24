@@ -6,6 +6,7 @@ JPEG it is sent), so answers do not depend on file names, formats or order.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import io
 import json
@@ -577,6 +578,14 @@ def test_unexpected_error_details_are_kept(folder, monkeypatch, capsys):
     assert "Traceback" in log_file.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("command", ["rename", "undo"])
+def test_config_on_rename_and_undo_is_reported_as_useless(folder, command, capsys):
+    cli.main([command, str(folder), "--config", "whatever.toml"])
+    assert f"--config has no effect on {command}" in capsys.readouterr().err
+    cli.main([command, "--help"])
+    assert "--config" not in capsys.readouterr().out
+
+
 def test_every_config_switch_can_be_turned_on_and_off_on_the_command_line():
     parser = cli.build_parser()
     switches = {name for name, option in ASSESS_OPTIONS.items() if option.kind is bool}
@@ -603,3 +612,23 @@ def test_cache_option_overrides_the_config_file(folder, use_stub, tmp_path):
     assert len(stub.seen) == asked
     cli.main(command)
     assert len(stub.seen) == 2 * asked
+
+
+def test_help_does_not_spell_out_the_home_folder():
+    assert cli._short_path(Path.home() / ".config" / "pictonym") == "~/.config/pictonym"
+    assert cli._short_path(Path("/etc/pictonym")) == "/etc/pictonym"
+
+
+def test_help_describes_every_option():
+    def options(parser):
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for sub in action.choices.values():
+                    yield from options(sub)
+            elif action.option_strings:
+                yield action
+
+    missing = [a.option_strings for a in options(cli.build_parser()) if not a.help]
+    assert not missing
+    text = " ".join(a.help for a in options(cli.build_parser()))
+    assert "higher:" in text
