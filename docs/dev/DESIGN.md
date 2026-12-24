@@ -84,7 +84,8 @@ Defaults per backend:
 
 `rename` options: `--plan PATH` (default: newest plan in `STATE/plans` for this folder),
 `--dry-run` (validate and print, change nothing), `--yes` (no confirmation
-prompt; required when stdin is not a terminal).
+prompt; required when stdin is not a terminal), `--skip-companions` (leave
+out images that have companion files).
 
 `undo` options: `--journal PATH` (default: newest journal for this folder not yet undone),
 `--yes`.
@@ -438,7 +439,13 @@ before `rename`; `rename` re-validates everything.
    warning; they never abort the whole run.
 4. Folders that must be created are created only if the plan's
    `allow_new_folders` is true (otherwise the item is skipped).
-5. Print the table and ask `Rename N files? [y/N]` unless `--yes`/`--dry-run`.
+5. Print the table. Name the images about to be renamed that have companion
+   files (`companions.py`: a non-image file in the same folder with the same
+   stem, or the image's full name plus something, ignoring case), because
+   those keep their old names. With `--skip-companions` such images were left
+   out before step 3; that does not count as a problem (exit code 0), but
+   an image that wanted the name of one left out does.
+   Then ask `Rename N files? [y/N]` unless `--yes`/`--dry-run`.
 6. Journal first: `STATE/journal/rename-<timestamp>.jsonl` is written whole
    (temp file, fsync, rename) under the Ctrl+C guard **before** anything
    moves. It has a header line (plan path, base folder, run id, command,
@@ -532,6 +539,7 @@ src/pictonym/
   rename.py        rename: find the plan, check it, ask, journal, move; roll back on Ctrl+C
   undo.py          undo: find each file by its journal intent and put it back
   plan_lookup.py   which plan to apply, and which of its items earlier runs already renamed
+  companions.py    files that share an image's name (sidecars, raw files, videos)
   validate.py      check a plan's items against the disk before anything moves
   moves.py         two-phase never-overwrite moves, the Ctrl+C guard, leftover temp files
   journal.py       journal format (intents, steps), fsynced writing, reading, finding

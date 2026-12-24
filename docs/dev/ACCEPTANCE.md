@@ -612,9 +612,9 @@ names, paths or details of the machine.
 * Setup: `notes.txt`, `pack.zip`, `clip.mp4`, `README`,
   `download.jpg.part`, and a sidecar `IMG_0042.xmp`.
 * Expect: none is renamed and none counts as a failure. Sidecars are not
-  renamed along with their image; this limit is written in the docs. It
-  SHOULD warn when an image being renamed has a sidecar with the same
-  stem.
+  renamed along with their image; this limit is written in the docs. Before
+  it asks, `rename` names the images that have a companion file with the same
+  name; with `--skip-companions` it leaves them out, exit 0.
 
 ### 46. File names with spaces, Unicode and emoji
 **MUST** · stub

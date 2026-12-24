@@ -122,6 +122,7 @@ class Settings:
     yes: bool = False  # assess: send without asking; rename, undo: change files without asking
     # rename / undo
     dry_run: bool = False
+    skip_companions: bool = False
     journal: Path | None = None
     # Not options, but where they came from: destination.py tells the user.
     url_typed: bool = False  # the address was given on the command line

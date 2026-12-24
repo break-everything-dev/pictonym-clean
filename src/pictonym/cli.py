@@ -357,6 +357,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", default=None, help="check and print, change nothing"
     )
     rename.add_argument(
+        "--skip-companions",
+        action="store_true",
+        default=None,
+        help="leave out images that have a companion file with the same name, such as IMG_0042.xmp "
+        "next to IMG_0042.JPG (only the image itself is ever renamed)",
+    )
+    rename.add_argument(
         "--yes", action="store_true", default=None, help="do not ask (required when input is not a terminal)"
     )
 
@@ -466,7 +473,12 @@ def _run_command(
             return run_assess(settings, backend, timestamp=timestamp)
         if command == "rename":
             code = apply.run_rename(
-                settings.plan, folder, state_dir, yes=settings.yes, dry_run=settings.dry_run
+                settings.plan,
+                folder,
+                state_dir,
+                yes=settings.yes,
+                dry_run=settings.dry_run,
+                skip_companions=settings.skip_companions,
             )
         else:
             code = apply.run_undo(settings.journal, folder, state_dir, yes=settings.yes)

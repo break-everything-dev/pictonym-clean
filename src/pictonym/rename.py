@@ -3,7 +3,9 @@
 :func:`run_rename` is the command. It finds the plan and the items an
 earlier run of the same plan already renamed (:mod:`.plan_lookup`; if
 that is all of them, it says so in one line), checks every other item
-against the disk (:mod:`.validate`), shows the table and asks. Then it:
+against the disk (:mod:`.validate`), shows the table, points out images
+whose companion files will not be renamed with them (:mod:`.companions`),
+and asks. Then it:
 
 1. writes the journal with its intent lines (:mod:`.journal`) before any
    file moves;
@@ -27,6 +29,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
 
+from .companions import find_companions
 from .console import command_line, confirm, plural
 from .constants import EXIT_ERROR, EXIT_INTERRUPTED, EXIT_OK, EXIT_PARTIAL
 from .journal import TMP_PREFIX, Intent, Journal, mark_undone
@@ -41,6 +44,7 @@ from .validate import CHANGED, MISSING, validate_plan
 
 log = logging.getLogger(__name__)
 
+MAX_COMPANIONS_SHOWN = 3  # images named on screen; the log names all of them
 DONE_EARLIER = "renamed earlier"  # table note for items an earlier run of the plan renamed
 
 
@@ -51,6 +55,7 @@ def run_rename(
     *,
     yes: bool,
     dry_run: bool,
+    skip_companions: bool = False,
     out: IO[str] = sys.stdout,
     input_fn: Callable[[str], str] = input,
     stdin_isatty: bool | None = None,
@@ -62,7 +67,8 @@ def run_rename(
     already applied), 1 nothing could be done (no or bad plan, a plan for
     another folder, no terminal to confirm on), 3 finished but some items
     were skipped or failed, 130 interrupted (after putting files back).
-    Items that already failed in ``assess`` do not change the exit code.
+    Items that already failed in ``assess`` do not change the exit code, nor
+    do images left out on request (``skip_companions``).
     """
     assess_command = command_line("assess", base_dir, state_dir)
     found = find_plan(plan_path, base_dir, state_dir)
@@ -87,7 +93,12 @@ def run_rename(
 
     _warn_about_leftovers(to_check, base_dir)
     allow_new_folders = plan.settings.get("allow_new_folders") is True
-    moves, skipped = validate_plan(to_check, base_dir, allow_new_folders)
+    left_out = _with_companions(to_check, base_dir) if skip_companions else {}
+    moves, skipped = validate_plan(
+        [item for item in to_check if item.source not in left_out], base_dir, allow_new_folders
+    )
+    partial = EXIT_PARTIAL if skipped else EXIT_OK
+    skipped.update(left_out)
 
     notes = {source: DONE_EARLIER for source in earlier.done}
     print(render_table(plan.items, skipped=skipped, notes=notes), file=out)
@@ -107,7 +118,7 @@ def run_rename(
             f"plan (added since assess); run `{assess_command}` to include them.",
             file=out,
         )
-    partial = EXIT_PARTIAL if skipped else EXIT_OK
+    _mention_companions(moves, base_dir, out)
     if not moves:
         print("Nothing to rename.", file=out)
         return partial
@@ -159,7 +170,43 @@ def run_rename(
             print(f"  {move.source} is still at {move.temp}; `pictonym undo` puts it back.", file=out)
     print(f"Journal: {journal.path}", file=out)
     print(f"To reverse: {command_line('undo', base_dir, state_dir)}", file=out)
-    return EXIT_PARTIAL if (counts.failed_now or skipped) else EXIT_OK
+    return EXIT_PARTIAL if counts.failed_now else partial
+
+
+def _with_companions(items: list[Item], base_dir: Path) -> dict[str, str]:
+    """``{source: reason}`` for the planned items that ``--skip-companions`` leaves out."""
+    planned = [
+        item.source
+        for item in items
+        if needs_move(item) and safe_relative(item.source) is not None  # a plan may be edited by hand
+    ]
+    return {
+        source: f"has a companion file ({PurePosixPath(companions[0]).name})"
+        for source, companions in find_companions(planned, base_dir).items()
+    }
+
+
+def _mention_companions(moves: list[Move], base_dir: Path, out: IO[str]) -> None:
+    """Say which images about to be renamed leave a companion file behind under the old name."""
+    found = find_companions([move.source for move in moves], base_dir)
+    if not found:
+        return
+    for image, companions in found.items():
+        log.debug("%s has companion files that keep their names: %s", image, ", ".join(companions))
+    shown = [
+        f"  {image}: {', '.join(PurePosixPath(name).name for name in companions)}"
+        for image, companions in list(found.items())[:MAX_COMPANIONS_SHOWN]
+    ]
+    if len(found) > MAX_COMPANIONS_SHOWN:
+        shown.append(f"  ... and {len(found) - MAX_COMPANIONS_SHOWN} more")
+    print(
+        f"{plural(len(found), 'image')} to rename {'has' if len(found) == 1 else 'have'} companion files "
+        "with the same name. Only the image is renamed; these stay as they are:",
+        *shown,
+        "To leave such images out, use --skip-companions.",
+        sep="\n",
+        file=out,
+    )
 
 
 def _intents(moves: list[Move], run_id: str, base_dir: Path) -> list[Intent]:

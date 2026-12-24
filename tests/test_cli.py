@@ -535,7 +535,7 @@ def test_main_rename_and_undo_dispatch(folder, monkeypatch, capsys):
     assert cli.main(["undo", str(folder), "--yes"]) == 3
     (_, rename_args, rename_kwargs), (_, undo_args, undo_kwargs) = calls
     assert rename_args == (None, folder.resolve(), folder.resolve() / ".pictonym")
-    assert rename_kwargs == {"yes": False, "dry_run": True}
+    assert rename_kwargs == {"yes": False, "dry_run": True, "skip_companions": False}
     assert undo_kwargs == {"yes": True}
 
 

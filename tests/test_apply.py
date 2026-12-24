@@ -1104,3 +1104,55 @@ def test_empty_and_intentless_journals_do_not_block_undo(base, state, caplog):
     assert code == 0, out
     assert contents(base) == {"a.jpg": "a.jpg"}
     assert "it is empty" in caplog.text and "records no renames" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Companion files (sidecars, raw files, paired videos)
+# ---------------------------------------------------------------------------
+
+
+def test_companions_are_named_before_the_question(base, state):
+    write_files(base, "IMG_0042.JPG", "IMG_0042.xmp", "img_0042.jpg.json", "IMG_0043.JPG", "notes.txt")
+    plan_path = plan_moves(state, base, {"IMG_0042.JPG": "lake.jpg", "IMG_0043.JPG": "hill.jpg"})
+    out = io.StringIO()
+    asked = []
+
+    def answer(question: str) -> str:
+        asked.append(out.getvalue())  # what was on screen when the question came
+        return "y"
+
+    code = run_rename(
+        plan_path, base, state, yes=False, dry_run=False, out=out, input_fn=answer, stdin_isatty=True
+    )
+    assert code == 0
+    assert "1 image to rename has companion files" in asked[0]
+    assert "IMG_0042.JPG: IMG_0042.xmp, img_0042.jpg.json" in asked[0]
+    assert "--skip-companions" in asked[0]
+    # Only the images were renamed.
+    assert set(contents(base)) == {"lake.jpg", "hill.jpg", "IMG_0042.xmp", "img_0042.jpg.json", "notes.txt"}
+
+
+def test_no_companions_no_message(base, state):
+    write_files(base, "a.jpg", "b.txt")
+    _code, out = rename(plan_moves(state, base, {"a.jpg": "lake.jpg"}), base, state)
+    assert "companion files" not in out
+
+
+def test_skip_companions_leaves_those_images_alone(base, state):
+    write_files(base, "a.jpg", "a.xmp", "b.jpg", "c.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "hill.jpg"})
+    code, out = rename(plan_path, base, state, skip_companions=True)
+    assert code == 0  # leaving them out was the user's wish, not a problem
+    assert "has a companion file (a.xmp)" in out and "1 renamed" in out and "1 skipped" in out
+    assert contents(base) == {"a.jpg": "a.jpg", "a.xmp": "a.xmp", "hill.jpg": "b.jpg", "c.jpg": "c.jpg"}
+    # The same plan can still be finished later without the option.
+    code, out = rename(plan_path, base, state)
+    assert code == 0 and contents(base)["lake.jpg"] == "a.jpg"
+
+
+def test_name_of_a_left_out_image_is_not_given_away(base, state):
+    write_files(base, "a.jpg", "a.xmp", "b.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "lake.jpg", "b.jpg": "a.jpg"})
+    code, _out = rename(plan_path, base, state, skip_companions=True)
+    assert code == 3
+    assert contents(base) == {"a.jpg": "a.jpg", "a.xmp": "a.xmp", "b.jpg": "b.jpg"}

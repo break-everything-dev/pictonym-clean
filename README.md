@@ -119,7 +119,7 @@ doesn't stop an image from becoming `notes.jpg`.
 
 ```sh
 pictonym assess FOLDER [options]   # ask the model, write a plan, show the table
-pictonym rename FOLDER [--plan P] [--dry-run] [--yes]
+pictonym rename FOLDER [--plan P] [--dry-run] [--yes] [--skip-companions]
 pictonym undo   FOLDER [--journal J] [--yes]
 ```
 
@@ -241,6 +241,11 @@ ability to undo.
   only the time changed), moves files in two phases so swaps and chains
   (`a → b`, `b → a`) are safe, and writes down what it is about to do
   before it moves anything.
+* Only the image itself is renamed. Files that share its name, such as
+  `IMG_0042.xmp` (edits and captions), `IMG_0042.CR2` (raw) or `IMG_0042.MOV`
+  (live photo), stay as they are, and the program that made them may no longer
+  find the image. `rename` lists such images before it asks;
+  `--skip-companions` leaves them out.
 * Ctrl+C during `rename` puts back everything moved so far. Even after a
   crash or power cut, `undo` can restore every file.
 * `undo` reverses the latest rename for that folder. It won't move a file
