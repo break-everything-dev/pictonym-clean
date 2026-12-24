@@ -1156,3 +1156,30 @@ def test_name_of_a_left_out_image_is_not_given_away(base, state):
     code, _out = rename(plan_path, base, state, skip_companions=True)
     assert code == 3
     assert contents(base) == {"a.jpg": "a.jpg", "a.xmp": "a.xmp", "b.jpg": "b.jpg"}
+
+
+# ---------------------------------------------------------------------------
+# File systems without hard links
+# ---------------------------------------------------------------------------
+
+
+def test_run_without_hard_links_says_so_once(base, state, monkeypatch, caplog):
+    write_files(base, "a.jpg", "b.jpg", "c.jpg")
+    plan_path = plan_moves(state, base, {"a.jpg": "b.jpg", "b.jpg": "a.jpg", "c.jpg": "lake.jpg"})
+
+    def no_links(source, target, **_options):
+        raise PermissionError(1, "Operation not permitted")
+
+    with caplog.at_level(logging.INFO, logger="pictonym"):
+        monkeypatch.setattr(os, "link", no_links)
+        code, _out = rename(plan_path, base, state)
+    assert code == 0
+    assert contents(base) == {"b.jpg": "a.jpg", "a.jpg": "b.jpg", "lake.jpg": "c.jpg"}
+    assert caplog.text.count("No hard links on this drive") == 1
+
+
+def test_run_with_hard_links_says_nothing_about_them(base, state, caplog):
+    write_files(base, "a.jpg")
+    with caplog.at_level(logging.INFO, logger="pictonym"):
+        rename(plan_moves(state, base, {"a.jpg": "lake.jpg"}), base, state)
+    assert "hard links" not in caplog.text

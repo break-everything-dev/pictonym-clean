@@ -456,7 +456,8 @@ before `rename`; `rename` re-validates everything.
    (`.pictonym-tmp-<runid>-<index><ext>`), then each temporary file to its
    target. Never overwrites: the final move is a hard link plus unlink where
    the file system supports it (a link fails if the target exists), with an
-   existence check plus `os.rename` as the fallback. A target that appeared
+   existence check plus `os.rename` as the fallback (the log says so once per
+   run, and the README states what that means). A target that appeared
    meanwhile fails that one item, and its file goes back to its original name.
    Each completed step is appended to the journal (`mkdir`, `tmp`, `final`,
    `back`, `rmdir`) and fsynced. Ctrl+C is held off for the moment of each

@@ -20,7 +20,7 @@ network shares), Pictonym checks that the target does not exist and then
 calls ``os.rename``; a file that another program creates in the instant
 between those two calls could be replaced. A crash between ``link`` and
 ``unlink`` leaves the file under both names; :mod:`.undo` removes the extra
-one.
+one. The log says so when a run has to use the second method.
 """
 
 from __future__ import annotations
@@ -102,16 +102,23 @@ def execute(moves: list[Move], base_dir: Path, journal: Journal, guard: Interrup
     its temporary name skips phase 1. The outcome is in each move's
     ``state``. ``guard.check()`` runs only between whole steps.
     """
+    said_no_links = False  # once per run is enough
     for move in moves:
         if move.source == move.temp:
             move.state = "tmp"
             continue
         try:
-            move_no_replace(base_dir / move.source, base_dir / move.temp)
+            linked = move_no_replace(base_dir / move.source, base_dir / move.temp)
         except OSError as exc:
             move.state, move.error = "failed", os_error_text(exc)
             log.error("cannot move %s: %s", move.source, move.error)
         else:
+            if not linked and not said_no_links:
+                said_no_links = True
+                log.info(
+                    "No hard links on this drive, so each new name is only checked right before the move; "
+                    "do not let another program add files here meanwhile"
+                )
             journal.write({"step": "tmp", "from": move.source, "to": move.temp})
             move.state = "tmp"
             log.debug("%s -> %s", move.source, move.temp)
@@ -151,10 +158,12 @@ def _put_back(move: Move, base_dir: Path, journal: Journal) -> None:
     log.info("%s stays as it was", move.source)
 
 
-def move_no_replace(source: Path, target: Path) -> None:
+def move_no_replace(source: Path, target: Path) -> bool:
     """Move ``source`` to ``target``; raise :class:`FileExistsError` if ``target`` exists.
 
-    See the module docstring for how this avoids overwriting and its limits.
+    Returns ``True`` if a hard link made that check watertight, ``False`` if
+    the file system has none and the target was only checked right before the
+    move. See the module docstring.
     """
     if os.path.lexists(target):
         raise FileExistsError(target)
@@ -169,8 +178,9 @@ def move_no_replace(source: Path, target: Path) -> None:
         if os.path.lexists(target):
             raise FileExistsError(target) from None
         os.rename(source, target)
-        return
+        return False
     os.unlink(source)
+    return True
 
 
 def drop_blocked_targets(

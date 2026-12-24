@@ -236,11 +236,15 @@ ability to undo.
 ## Safety
 
 * `assess` never touches your images.
-* `rename` never overwrites a file. It checks that every file is still the
+* `rename` does not overwrite files. It checks that every file is still the
   one that was assessed (size and modification time, or its checksum if
   only the time changed), moves files in two phases so swaps and chains
   (`a → b`, `b → a`) are safe, and writes down what it is about to do
-  before it moves anything.
+  before it moves anything. One limit: on drives without hard links (FAT and
+  exFAT, so most USB sticks and memory cards, and some network shares) it can
+  only check that a name is free right before each move. If another program
+  creates a file with exactly that name in that instant, that file could be
+  replaced. The log says when a run had to work that way.
 * Only the image itself is renamed. Files that share its name, such as
   `IMG_0042.xmp` (edits and captions), `IMG_0042.CR2` (raw) or `IMG_0042.MOV`
   (live photo), stay as they are, and the program that made them may no longer
