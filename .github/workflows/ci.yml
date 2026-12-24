@@ -30,3 +30,19 @@ jobs:
           ruff format --check .
       - name: Tests
         run: pytest -q
+
+  oldest-setuptools:
+    name: build with the oldest allowed setuptools
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build, install and run
+        run: |
+          oldest=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["build-system"]["requires"][0].replace(">=", "=="))')
+          python -m pip install "$oldest"
+          python -m pip wheel --no-deps --no-build-isolation --wheel-dir dist .
+          python -m pip install dist/*.whl
+          pictonym --version
