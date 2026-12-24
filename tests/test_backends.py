@@ -571,3 +571,37 @@ def test_url_login_is_not_in_error_messages():
     with pytest.raises(BackendError) as error:
         backend.list_models(attempts=1)
     assert "127.0.0.1:9" in str(error.value) and "hunter2" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("model", "details", "expected"),
+    [
+        ("m", {"capabilities": ["vision"]}, None),
+        (
+            "m",
+            {"capabilities": ["vision"], "remote_host": "https://ollama.com:443"},
+            "https://ollama.com:443",
+        ),
+        ("m:31b-cloud", {}, "https://ollama.com"),
+    ],
+)
+def test_ollama_check_notices_cloud_models(stub, model, details, expected):
+    stub.default("/api/tags", Reply(200, {"models": [{"name": with_tag(model)}]}))
+    stub.default("/api/show", Reply(200, details))
+    backend = OllamaBackend(url=stub.url, model=model)
+    backend.check()
+    assert backend.forwards_to == expected
+
+
+def test_openai_style_address_of_a_local_ollama_with_a_cloud_model():
+    local, remote = "http://localhost:11434/v1", "https://models.example.com/v1"
+    assert OpenAIBackend(url=local, model="x:235b-cloud").forwards_to == "https://ollama.com"
+    assert OpenAIBackend(url=local, model="x:235b").forwards_to is None
+    assert OpenAIBackend(url=remote, model="x:235b-cloud").forwards_to is None  # announced as remote anyway
+
+
+def test_ollama_that_cannot_describe_a_model_gets_a_warning(stub, caplog):
+    stub.default("/api/tags", Reply(200, {"models": [{"name": "m:latest"}]}))
+    stub.default("/api/show", Reply(400, {"error": "no"}))
+    OllamaBackend(url=stub.url, model="m").check()
+    assert "cannot tell whether m runs on this server" in caplog.text

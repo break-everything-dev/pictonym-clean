@@ -1,7 +1,8 @@
-"""Talking to the person at the terminal during rename and undo.
+"""Talking to the person at the terminal.
 
 Both commands ask before changing anything (:func:`confirm`); without a
-terminal they need ``--yes``. Both end by printing the exact next command
+terminal they need ``--yes``. ``assess`` uses the same question before it
+sends images to another computer. Rename and undo end by printing the exact next command
 (:func:`command_line`), which must work when copied, so it carries
 ``--state-dir`` when that is not the default.
 """
@@ -9,6 +10,7 @@ terminal they need ``--yes``. Both end by printing the exact next command
 from __future__ import annotations
 
 import logging
+import os
 import shlex
 import sys
 from collections.abc import Callable
@@ -34,19 +36,51 @@ def plural(number: int, word: str) -> str:
     return f"{number} {word}{'' if number == 1 else 's'}"
 
 
+def is_terminal(stdin_isatty: bool | None = None) -> bool:
+    """Is there someone to answer a question? (``stdin_isatty`` overrides the check, for tests.)"""
+    if stdin_isatty is None:
+        return sys.stdin is not None and sys.stdin.isatty()
+    return stdin_isatty
+
+
+def can_ask_on_stderr() -> bool:
+    """Would a question on stderr be seen and answered?
+
+    No if stdin or stderr is not a terminal (``2> log`` would hide the question
+    and wait forever), or if the command runs in the background of a shell.
+    """
+    if not is_terminal() or sys.stderr is None or not sys.stderr.isatty():
+        return False
+    try:
+        return os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+    except (AttributeError, OSError, ValueError):  # no process groups here (Windows)
+        return True
+
+
+def ask_on_stderr(question: str) -> str:
+    """Like ``input``, but the question goes to stderr, so it shows even if stdout is redirected."""
+    sys.stderr.write(question)
+    sys.stderr.flush()
+    return input()
+
+
 def confirm(
     question: str,
     yes: bool,
     out: IO[str],
     input_fn: Callable[[str], str],
     stdin_isatty: bool | None,
+    cancelled: str = "nothing was changed",
+    declined: int = EXIT_OK,
 ) -> int | None:
-    """Ask ``question [y/N]``. Returns ``None`` to go ahead, or the exit code to stop with."""
+    """Ask ``question [y/N]``. Returns ``None`` to go ahead, or the exit code to stop with.
+
+    ``cancelled`` completes the message after a "no", and ``declined`` is its
+    exit code.
+    """
     if yes:
         return None
-    if stdin_isatty is None:
-        stdin_isatty = sys.stdin is not None and sys.stdin.isatty()
-    if not stdin_isatty:
+    if not is_terminal(stdin_isatty):
         log.error("not a terminal: add --yes to go ahead without being asked")
         return EXIT_ERROR
     out.flush()
@@ -55,12 +89,12 @@ def confirm(
     except EOFError:
         answer = ""
     except KeyboardInterrupt:
-        print("\nCancelled; nothing was changed.", file=out)
+        print(f"\nCancelled; {cancelled}.", file=out)
         return EXIT_INTERRUPTED
     if answer.strip().lower() in ("y", "yes"):
         return None
-    print("Cancelled; nothing was changed.", file=out)
-    return EXIT_OK
+    print(f"Cancelled; {cancelled}.", file=out)
+    return declined
 
 
 def check_folder(what: str, path: Path, recorded: str, base_dir: Path, hint: str = "") -> bool:

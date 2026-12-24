@@ -72,6 +72,7 @@ Common options: `--state-dir PATH` (default `FOLDER/.pictonym`),
 | `--prompt-dir PATH` | built-in | Folder with `system.txt` / `naming.txt` overrides |
 | `--no-cache` / `--cache` | off | Ignore cached model answers (still writes new ones) |
 | `--plan PATH` | `STATE/plans/plan-<timestamp>.json` | Where to write the plan |
+| `--yes` | off | Do not ask before sending images to another computer |
 
 Defaults per backend:
 
@@ -216,6 +217,36 @@ Parsing (`analysis.py`) is forgiving and never trusts the model:
 * On a parse error the request is retried once; a second failure marks the
   image `failed` with the error message.
 
+### Where images go (`destination.py`)
+
+The user must know where images go before the first one leaves.
+
+* `announce` prints the address (scheme, host, port), the number of images and
+  whether an API key goes along. For this computer (`localhost`, loopback
+  addresses) that is an INFO line; for any other address a warning, which `-q`
+  shows too and which says when the address comes from the config file or is
+  the backend's default. `http://` to another computer gets a second
+  warning.
+* `must_ask` decides whether to ask `Send them? [y/N]`: yes, if the address is
+  not this computer and `--url` was not typed on this command line, unless
+  `--yes`. The question goes to stderr. If nobody can answer (stdin or stderr
+  is not a terminal, or a background job), the run goes on after the warning,
+  so scripts keep working. "No" is exit code 1, so that
+  `assess ... && rename ... --yes` does not go on with an older plan.
+* This happens before `check()`, which already sends the key. Only a missing
+  key that the service insists on is reported first, without a question.
+* Ollama's cloud models run elsewhere although the address is local. Only the
+  server knows for sure, so `check()` sets the backend's `forwards_to` (from
+  the server's `remote_host`, or a `cloud` tag), and `assess` announces and
+  asks once more before the first image.
+* What was announced must hold: the HTTP helpers refuse a redirect to another
+  host (or from https to http), and never use a proxy from the environment
+  for a server on this computer.
+* `urls.py` accepts only plain `http(s)://host[:port][/path]` addresses, because
+  programs disagree about the host in odd ones. A login in a URL
+  (`http://user:password@host`) is removed from everything shown, logged or
+  stored.
+
 ### Backends (`backends/`)
 
 Each backend is one small module with one class:
@@ -223,6 +254,8 @@ Each backend is one small module with one class:
 ```python
 class Backend(Protocol):
     name: str  # "ollama", "openai", "anthropic"
+    forwards_to: str | None  # where the server passes images on to, if elsewhere (set by check)
+    key_missing: bool  # check() will stop the run without contacting anything
 
     def check(self) -> None: ...  # fast reachability/model check; raises BackendError
     def generate(self, req: VisionRequest) -> str: ...  # raw text answer
@@ -239,7 +272,8 @@ class Backend(Protocol):
   retry once without it). `check()` calls `GET {url}/api/tags` and fails
   with "model X is not pulled; run `ollama pull X`" when it is missing
   (suggesting close matches that are installed), then `POST /api/show` to
-  refuse a model without the vision capability.
+  refuse a model without the vision capability and to notice cloud models
+  (`remote_host`, or a `cloud` tag).
 * **openai**: `POST {url}/chat/completions` with content parts
   `[{"type":"text"}, {"type":"image_url","image_url":{"url":"data:...;base64,..."}}]`,
   `response_format: {"type":"json_schema", ...}`. If the server answers 400
@@ -458,7 +492,7 @@ before `rename`; `rename` re-validates everything.
 
 ### Console output
 
-assess prints progress lines to stderr:
+assess first says where the images go, then prints progress lines to stderr:
 `[ 3/40] IMG_0042.JPG -> misty-alpine-lake (92)  12.4s`
 then the result table on stdout:
 
@@ -486,6 +520,7 @@ src/pictonym/
   scanner.py       find images, fingerprints
   imaging.py       load/convert/downscale -> JPEG bytes, pixels only
   urls.py          check a URL, tell this computer from others, hide logins
+  destination.py   where images go: what to say, when to ask
   prompts.py       load + render templates, schema, prompt_hash
   prompts/system.txt, prompts/naming.txt
   analysis.py      assess one image: cache -> backend -> parse/validate

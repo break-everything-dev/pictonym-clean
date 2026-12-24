@@ -83,6 +83,14 @@ def test_config_url_model_and_key_belong_to_the_configured_backend():
     assert unnamed.url == "http://server:8080/v1"
 
 
+def test_settings_remember_where_the_address_came_from():
+    config = {"backend": "openai", "url": "http://server:8080/v1", "model": "local", "workers": 2}
+    configured = build_settings("assess", BASE, config)
+    assert configured.from_config == ("backend", "model", "url", "workers") and not configured.url_typed
+    typed = build_settings("assess", {**BASE, "url": "http://other:1/v1", "workers": 4}, config)
+    assert typed.from_config == ("backend", "model") and typed.url_typed
+
+
 def test_url_must_be_http():
     with pytest.raises(ConfigError, match="url must look like") as error:
         build_settings("assess", {**BASE, "model": "m", "url": "me:hunter2@localhost:11434"}, {})

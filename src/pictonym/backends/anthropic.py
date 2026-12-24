@@ -26,6 +26,7 @@ class AnthropicBackend:
     default_url = "https://api.anthropic.com"
     default_model: str | None = "claude-haiku-5-5"
     default_api_key_env: str | None = "ANTHROPIC_API_KEY"
+    forwards_to: str | None = None
 
     def __init__(
         self,
@@ -42,6 +43,11 @@ class AnthropicBackend:
         self._api_key = api_key or None
         self.api_key_env = api_key_env
 
+    @property
+    def key_missing(self) -> bool:
+        """True if :meth:`check` will stop the run before contacting the service."""
+        return not self._api_key
+
     def _headers(self) -> dict[str, str]:
         headers = {"anthropic-version": API_VERSION}
         if self._api_key:
@@ -51,7 +57,7 @@ class AnthropicBackend:
     def check(self) -> None:
         """Check that a key is set and accepted (``GET /v1/models``, which costs nothing)."""
         variable = self.api_key_env or "ANTHROPIC_API_KEY"
-        if not self._api_key:
+        if self.key_missing:
             raise BackendError(
                 f"no API key: set the environment variable {variable} "
                 "(or name another variable with --api-key-env)",

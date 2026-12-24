@@ -119,10 +119,14 @@ class Settings:
     prompt_dir: Path | None = None
     no_cache: bool = False
     plan: Path | None = None  # assess: where to write; rename: which plan to apply
+    yes: bool = False  # assess: send without asking; rename, undo: change files without asking
     # rename / undo
     dry_run: bool = False
-    yes: bool = False
     journal: Path | None = None
+    # Not options, but where they came from: destination.py tells the user.
+    url_typed: bool = False  # the address was given on the command line
+    from_config: tuple[str, ...] = ()  # names of the options taken from the config file
+    sends_key: bool = False  # an API key is set and goes along with every request
 
     @property
     def allow_new_folders(self) -> bool:
@@ -255,6 +259,8 @@ def build_settings(command: str, cli_values: Mapping[str, Any], config_values: M
     typed = {k: v for k, v in cli_values.items() if k in known and v is not None}
     configured = {k: v for k, v in _for_backend(config_values, typed).items() if k in known}
     settings = Settings(command=command, **{**configured, **typed})
+    settings.url_typed = bool(typed.get("url"))  # --url "" means the default address
+    settings.from_config = tuple(sorted(configured.keys() - typed.keys()))
     apply_backend_defaults(settings)
     if command == "assess":
         try:

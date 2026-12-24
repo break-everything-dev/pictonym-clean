@@ -30,7 +30,12 @@ thinking off, but the instruct variants are faster and more predictable.
 
 "Tested" means we ran Pictonym's prompts on varied stock photos, on a CPU,
 and judged the names by eye against the images. Please send results for the others (see below).
-Models come and go quickly: anything tagged `vision` in the
+Models with a `cloud` tag (`...:cloud`, `...-cloud`) don't run on your computer:
+Ollama passes your images on to its own servers, and Pictonym says so before
+the first one goes.
+
+Each model has its own licence and usage terms, shown on its page in the
+Ollama library. Models come and go quickly: anything tagged `vision` in the
 [Ollama library](https://ollama.com/search?c=vision) is worth a try.
 
 ## Other local servers
@@ -41,7 +46,9 @@ llama.cpp's `llama-server`, LM Studio, vLLM and others speak the OpenAI API:
 pictonym assess ~/Pictures/Wallpapers --backend openai --url http://localhost:8080/v1 --model MODEL
 ```
 
-No API key is needed for a local server. Pictonym asks for JSON matching a
+No API key is needed for a local server. If `OPENAI_API_KEY` happens to be set,
+it is sent along all the same; unset it for the run, or name another variable
+with `--api-key-env`. Pictonym asks for JSON matching a
 schema and falls back to plain JSON if the server doesn't support schemas.
 
 ## Hosted APIs
@@ -54,7 +61,9 @@ pictonym assess ~/Pictures/Wallpapers --backend openai --model MODEL --workers 4
 Hosted models are the most accurate and need no local hardware, but your
 images (downscaled to `--max-side`, 1024 pixels by default) leave your
 machine, and each image costs a small amount. `--workers` sends several
-requests at once.
+requests at once. Pictonym asks before it sends images to an address you did
+not type yourself; `--yes` skips that. The README says exactly
+[what is sent](../README.md#what-leaves-your-computer).
 
 ## Compare models on your own images
 

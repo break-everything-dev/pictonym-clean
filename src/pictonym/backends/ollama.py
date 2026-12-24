@@ -5,6 +5,10 @@ list, the answer schema as ``format`` (structured output) and ``think: false``
 so thinking models answer straight away. Older servers that reject ``think``
 are retried once without it, and the field is then left out for the rest of
 the run.
+
+Ollama can also run *cloud* models: the local server then passes every
+request on to Ollama's own service. :meth:`OllamaBackend.check` notices that
+and sets ``forwards_to``, so ``assess`` can say so before sending an image.
 """
 
 from __future__ import annotations
@@ -17,6 +21,8 @@ from pictonym.backends.base import BackendError, VisionRequest, clean_text, get_
 log = logging.getLogger(__name__)
 
 CHECK_TIMEOUT = 10.0
+# Where Ollama runs cloud models, if the server does not say.
+CLOUD_HOST = "https://ollama.com"
 
 
 def with_tag(name: str) -> str:
@@ -27,6 +33,16 @@ def with_tag(name: str) -> str:
     """
     last_part = name.rsplit("/", 1)[-1]
     return name if ":" in last_part else f"{name}:latest"
+
+
+def is_cloud_model(name: str) -> bool:
+    """True for names whose tag marks a model that runs on Ollama's servers.
+
+    >>> [is_cloud_model(n) for n in ("gemma4:cloud", "gemma4:31b-cloud", "gemma4:31b", "my-cloud-model")]
+    [True, True, False, False]
+    """
+    tag = with_tag(name).rsplit(":", 1)[-1].lower()
+    return tag == "cloud" or tag.endswith("-cloud")
 
 
 def similar_models(wanted: str, installed: list[str]) -> list[str]:
@@ -56,6 +72,7 @@ class OllamaBackend:
     default_url = "http://localhost:11434"
     default_model: str | None = None  # the user must choose a model they have pulled
     default_api_key_env: str | None = None
+    key_missing = False
 
     def __init__(
         self,
@@ -72,6 +89,7 @@ class OllamaBackend:
         self._api_key = api_key or None
         self.api_key_env = api_key_env
         self._send_think = True
+        self.forwards_to: str | None = None  # set by check() for cloud models
 
     def _headers(self) -> dict[str, str]:
         # Plain Ollama needs no key; one is sent only if configured (e.g. behind a proxy).
@@ -106,17 +124,22 @@ class OllamaBackend:
             raise BackendError(
                 f"model {self.model} is not pulled; {did_you_mean}run `ollama pull {self.model}`", fatal=True
             )
-        capabilities = self._capabilities()
+        details = self._show()
+        remote_host = details.get("remote_host")
+        if remote_host or is_cloud_model(self.model):
+            self.forwards_to = str(remote_host or CLOUD_HOST)
+        listed = details.get("capabilities")
+        capabilities = [str(c) for c in listed] if isinstance(listed, list) else []
         if capabilities and "vision" not in capabilities:
             raise BackendError(
                 f"model {self.model} does not accept images; choose a vision model", fatal=True
             )
         log.debug("Ollama at %s has %s (capabilities: %s)", self.url, self.model, capabilities or "unknown")
 
-    def _capabilities(self) -> list[str]:
-        """What the model can do, from ``POST /api/show``; empty if the server does not say."""
+    def _show(self) -> dict:
+        """What the server knows about the model (``POST /api/show``); empty if it does not say."""
         try:
-            data = post_json(
+            return post_json(
                 f"{self.url}/api/show",
                 {"model": self.model},
                 headers=self._headers(),
@@ -125,10 +148,8 @@ class OllamaBackend:
                 attempts=1,
             )
         except BackendError as exc:
-            log.debug("cannot read capabilities of %s: %s", self.model, exc)
-            return []
-        capabilities = data.get("capabilities")
-        return [str(c) for c in capabilities] if isinstance(capabilities, list) else []
+            log.warning("cannot tell whether %s runs on this server or elsewhere: %s", self.model, exc)
+            return {}
 
     def _payload(self, req: VisionRequest) -> dict:
         payload: dict = {

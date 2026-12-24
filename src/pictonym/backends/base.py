@@ -82,9 +82,18 @@ class BackendError(Exception):
 
 
 class Backend(Protocol):
-    """The interface every backend class implements."""
+    """The interface every backend class implements.
+
+    ``forwards_to`` is where the server passes requests on to, if that is
+    another computer (set by :meth:`check`; only Ollama's cloud models).
+    ``key_missing`` means :meth:`check` will stop the run for want of an API
+    key, before contacting anything. Both let ``assess`` tell the user the
+    truth before an image is sent.
+    """
 
     name: str
+    forwards_to: str | None
+    key_missing: bool
 
     def check(self) -> None:
         """Fast reachability/model check; raises :class:`BackendError`."""

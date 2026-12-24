@@ -20,6 +20,8 @@ import logging
 import threading
 
 from pictonym.backends.base import BackendError, VisionRequest, clean_text, get_json, post_json
+from pictonym.backends.ollama import CLOUD_HOST, is_cloud_model
+from pictonym.urls import is_this_computer
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +35,8 @@ class OpenAIBackend:
     default_url = "https://api.openai.com/v1"
     default_model: str | None = None  # model names differ per server, so the user chooses
     default_api_key_env: str | None = "OPENAI_API_KEY"
+    forwards_to: str | None = None
+    key_missing = False  # local servers need none, so a missing key is not known to be a problem
 
     def __init__(
         self,
@@ -48,6 +52,8 @@ class OpenAIBackend:
         self.timeout = timeout
         self._api_key = api_key or None
         self.api_key_env = api_key_env
+        if is_this_computer(url) and is_cloud_model(model):  # Ollama's OpenAI-style address
+            self.forwards_to = CLOUD_HOST
         # Request fields this server turned out not to accept (see module docstring).
         self._use_response_format = True
         self._use_max_completion_tokens = False

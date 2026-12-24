@@ -49,6 +49,8 @@ class StubBackend:
         name: str = "stub",
     ):
         self.name = name
+        self.forwards_to = None
+        self.key_missing = False
         self.fail = fail or {}  # call number (1-based) -> exception to raise
         self.check_error = check_error
         self.seen: list[dict] = []
@@ -631,4 +633,4 @@ def test_help_describes_every_option():
     missing = [a.option_strings for a in options(cli.build_parser()) if not a.help]
     assert not missing
     text = " ".join(a.help for a in options(cli.build_parser()))
-    assert "higher:" in text
+    assert "hosted service" in text and "higher:" in text

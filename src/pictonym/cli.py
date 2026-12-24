@@ -38,6 +38,7 @@ from pictonym.config import (
     default_config_path,
     load_config,
 )
+from pictonym.console import ask_on_stderr, can_ask_on_stderr, confirm
 from pictonym.constants import (
     EXIT_ERROR,
     EXIT_INTERRUPTED,
@@ -46,6 +47,7 @@ from pictonym.constants import (
     EXIT_USAGE,
     STATE_DIR_NAME,
 )
+from pictonym.destination import announce, must_ask
 from pictonym.logs import RunLog, iso_now, open_log_file, run_timestamp, setup_logging, shutdown_logging
 from pictonym.plan import FAILED, PLANNED, UNCHANGED, Item, Plan, save_plan
 from pictonym.prompts import PromptError, build_prompts
@@ -86,7 +88,7 @@ workflow:
 MAIN_EPILOG = f"""\
 examples:
   local model (Ollama):  pictonym assess ~/Pictures/Wallpapers --model qwen3-vl:4b-instruct
-  hosted model:          export ANTHROPIC_API_KEY=...
+  hosted model:          export ANTHROPIC_API_KEY=...      (sends the images to that service)
                          pictonym assess ~/Pictures/Wallpapers --backend anthropic
 
 files:
@@ -112,8 +114,16 @@ examples:
 
 backend defaults:
   ollama     http://localhost:11434, no key, --model required
+             (this computer: no image leaves it, unless MODEL is an Ollama cloud model)
   openai     https://api.openai.com/v1, key in $OPENAI_API_KEY (optional for local servers), --model required
+             (a hosted service, unless --url names a server of your own)
   anthropic  https://api.anthropic.com, key in $ANTHROPIC_API_KEY, model claude-haiku-5-5
+             (a hosted service)
+
+Before anything is sent, assess says where it goes. If that is another
+computer and you did not type --url, it asks first (skip that with --yes).
+The key goes to whatever --url names; unset the variable, or name another
+one with --api-key-env, to keep it from a server it was not meant for.
 """
 
 RENAME_EPILOG = """\
@@ -193,11 +203,18 @@ def _add_assess_options(parser: argparse.ArgumentParser) -> None:
     # the real defaults are shown in the help text.
     d = _DEFAULTS
     add = parser.add_argument
-    add("--backend", choices=tuple(BACKENDS), help=f"which API to call (default: {d.backend})")
+    add(
+        "--backend",
+        choices=tuple(BACKENDS),
+        help=f"which API to call (default: {d.backend}, on this computer); openai and anthropic send "
+        "your images to a hosted service unless --url names another server",
+    )
     add("--model", metavar="NAME", help="model name (required for ollama and openai)")
     add("--url", metavar="URL", help="server or base URL (default: depends on the backend)")
     add(
-        "--api-key-env", metavar="VAR", help="environment variable holding the API key (default: per backend)"
+        "--api-key-env",
+        metavar="VAR",
+        help="environment variable holding the API key, which is sent to the server (default: per backend)",
     )
     # The --no-... forms let the command line switch off something the config file turned on.
     add(
@@ -296,6 +313,12 @@ def _add_assess_options(parser: argparse.ArgumentParser) -> None:
         type=Path,
         metavar="PATH",
         help="where to write the plan (default: STATE/plans/plan-<timestamp>.json)",
+    )
+    add(
+        "--yes",
+        action="store_true",
+        default=None,
+        help="do not ask before sending images to another computer",
     )
 
 
@@ -426,10 +449,12 @@ def _run_command(
         except ConfigError as exc:
             log.error("%s", exc)
             return EXIT_USAGE
+        if command == "assess":
+            api_key = os.environ.get(settings.api_key_env or "") or None
+            settings.sends_key = api_key is not None
         log.debug("settings: %s", settings.for_log())
 
         if command == "assess":
-            api_key = os.environ.get(settings.api_key_env or "") or None
             backend = create_backend(
                 settings.backend,
                 url=settings.url or "",
@@ -492,8 +517,13 @@ def run_assess(
     out: IO[str] | None = None,
     *,
     timestamp: str | None = None,
+    input_fn: Callable[[str], str] = ask_on_stderr,
+    can_ask: bool | None = None,
 ) -> int:
     """Assess every image in ``settings.folder`` with ``backend`` and write a plan.
+
+    Says where the images go before anything is sent; if they leave this
+    computer it may ask first (:func:`pictonym.destination.must_ask`).
 
     Progress goes to stderr (through logging); the result table and a footer
     with the plan path and the rename command go to ``out`` (default stdout).
@@ -529,6 +559,12 @@ def run_assess(
     if not files:
         return _no_images(base_dir, settings)
 
+    # Nothing, not even an API key, is sent before the user was told where it goes.
+    # (Without the key a service insists on, check() stops before contacting it: nothing to ask.)
+    if not backend.key_missing:
+        stop = _announce_and_ask(settings, len(files), None, input_fn, can_ask)
+        if stop is not None:
+            return stop
     try:
         log_path = open_log_file()
     except OSError as exc:
@@ -539,6 +575,11 @@ def run_assess(
     except BackendError as exc:
         log.error("%s", exc)
         return EXIT_ERROR
+    # Only the server knows whether a model runs elsewhere (Ollama's cloud models).
+    if backend.forwards_to:
+        stop = _announce_and_ask(settings, len(files), backend.forwards_to, input_fn, can_ask)
+        if stop is not None:
+            return stop
 
     log.info(
         "Assessing %d image(s) with %s/%s (prompt %s, %d worker(s))",
@@ -613,6 +654,36 @@ def run_assess(
         log_path or state_dir / "logs",
     )
     return EXIT_PARTIAL if counts[FAILED] else EXIT_OK
+
+
+def _announce_and_ask(
+    settings: Settings,
+    count: int,
+    cloud_host: str | None,
+    input_fn: Callable[[str], str],
+    can_ask: bool | None,
+) -> int | None:
+    """Say where the images go and ask if need be. Returns ``None`` to go on, or the exit code.
+
+    If there is nobody to answer, the run goes on after the announcement, so
+    scripts and scheduled jobs keep working. A "no" is exit code 1, not 0:
+    ``assess ... && rename ... --yes`` must not go on with an older plan.
+    ``can_ask`` overrides the terminal check, for tests.
+    """
+    announce(settings, count, cloud_host)
+    if can_ask is None:
+        can_ask = can_ask_on_stderr()
+    if not can_ask or not must_ask(settings, cloud_host):
+        return None
+    return confirm(
+        "Send them?",
+        yes=False,
+        out=sys.stderr,
+        input_fn=input_fn,
+        stdin_isatty=True,
+        cancelled="no image was sent",
+        declined=EXIT_ERROR,
+    )
 
 
 def _warn_about_leftovers(base_dir: Path) -> None:

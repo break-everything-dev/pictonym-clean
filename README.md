@@ -24,6 +24,9 @@ say what they show: `broken-dock-reeds.jpg`, `foggy-train-station.png`,
   you already have or letting Pictonym create new ones.
 * **Logged.** Every run writes a timestamped log; every rename writes a
   journal.
+* **Private by default.** With a local model nothing leaves your computer.
+  With a hosted one, Pictonym tells you where your images go before it sends
+  them. See [What leaves your computer](#what-leaves-your-computer).
 
 ## Install
 
@@ -135,6 +138,7 @@ Useful `assess` options (see `pictonym assess --help` for all):
 | `--max-words` | 3 | words per name |
 | `--candidates` | 3 | names proposed per image |
 | `--workers` | 1 | parallel requests (for hosted APIs) |
+| `--yes` | off | don't ask before sending images to another computer |
 
 ### Other backends
 
@@ -149,9 +153,7 @@ pictonym assess ~/Pictures/Wallpapers --backend openai --model MODEL --workers 4
 pictonym assess ~/Pictures/Wallpapers --backend anthropic --workers 4
 ```
 
-With a hosted API your images (downscaled to `--max-side`, default 1024
-pixels) are sent to that provider. Use a local model if that matters to
-you.
+The last two are hosted services: your images are sent to them.
 
 ### Config file
 
@@ -166,7 +168,54 @@ style = "kebab"
 
 The command line wins over the config file; every on/off option has a form
 for each direction (`--organize` and `--no-organize`, `--no-cache` and
-`--cache`).
+`--cache`). `url`, `model` and `api_key_env` belong to the `backend` named in the
+file: with another `--backend` on the command line they are not used (so do
+name one in the file if you switch between backends). Only `assess` reads the
+file.
+
+## What leaves your computer
+
+Only `assess` uses the network, and only to talk to the model you chose.
+`rename` and `undo` never do. Pictonym has no telemetry, no accounts and no
+update check.
+
+| Model | Where your images go |
+| --- | --- |
+| Ollama or another program on `localhost` (the default) | to that program on your computer, and nowhere else |
+| an Ollama *cloud* model (`...:cloud`, `...-cloud`) | your local Ollama passes them on to Ollama's servers |
+| `--backend openai` without `--url`, `--backend anthropic` | to that company's hosted service |
+| any other `--url` | to the server you name |
+
+Before any image or key is sent, `assess` prints the address, how many images
+may go there, and whether an API key goes along. If the address is not your own
+computer this is a warning, shown even with `-q`, and unless you typed the
+address yourself with `--url`, it asks first. `--yes` skips the question. In a
+script, where nobody can answer, it prints the warning and goes on.
+
+**What is sent, per image:** a copy of the picture (JPEG, at most
+`--max-side` pixels on the longest side, 1024 by default), the prompt, the
+model's name and settings, and, with `--organize`, the names of the folders
+that already exist in `FOLDER`.
+
+**What is not sent:** file names and paths, and anything embedded in the file,
+such as EXIF data (camera, date, GPS position), comments and captions. The
+picture itself is sent as it is, so a street sign or a face in it is visible to
+whoever runs the model.
+
+**API keys.** The key in the backend's variable (`OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY`) goes to whatever server `--url` names. If you use
+`--backend openai` with a server that key was not issued for, unset the
+variable for that run or name another one with `--api-key-env`. Over
+`http://` to another computer both images and key travel unencrypted, also
+through a proxy if your system uses one; `assess` warns about that. Keys are
+never written to logs, plans or the cache, and a server cannot redirect your
+images or key to a different host.
+
+**Hosted services** process what they receive under their own terms and may
+keep it for a while. Read them first:
+[OpenAI](https://developers.openai.com/api/docs/guides/your-data),
+[Anthropic](https://www.anthropic.com/legal/commercial-terms),
+[Ollama](https://ollama.com/privacy) (cloud models).
 
 ## Where things are kept
 
