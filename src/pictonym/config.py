@@ -9,6 +9,10 @@ underscores, for example::
     max_words = 3
     style = "kebab"
 
+``url``, ``model`` and ``api_key_env`` belong to the ``backend`` the file names:
+with another ``--backend`` on the command line they are left out, so an address
+or key meant for one service is never used for another.
+
 Unknown keys produce a warning, not an error. Wrong types or out-of-range
 values raise :class:`ConfigError`. The option table :data:`ASSESS_OPTIONS`
 is used both for the config file and for the command line, so the two always
@@ -31,6 +35,9 @@ from pictonym.naming import STYLES
 from pictonym.urls import check_url
 
 log = logging.getLogger(__name__)
+
+# Config-file keys that only make sense for the backend the file names.
+BACKEND_KEYS = ("url", "model", "api_key_env")
 
 
 class ConfigError(Exception):
@@ -245,10 +252,9 @@ def build_settings(command: str, cli_values: Mapping[str, Any], config_values: M
     address is not a plain ``http(s)://`` one.
     """
     known = {f.name for f in fields(Settings)}
-    values: dict[str, Any] = {"command": command}
-    values.update({k: v for k, v in config_values.items() if k in known})
-    values.update({k: v for k, v in cli_values.items() if k in known and v is not None})
-    settings = Settings(**values)
+    typed = {k: v for k, v in cli_values.items() if k in known and v is not None}
+    configured = {k: v for k, v in _for_backend(config_values, typed).items() if k in known}
+    settings = Settings(command=command, **{**configured, **typed})
     apply_backend_defaults(settings)
     if command == "assess":
         try:
@@ -258,6 +264,19 @@ def build_settings(command: str, cli_values: Mapping[str, Any], config_values: M
         if not settings.model:
             raise MissingModelError(settings.backend, settings.url)
     return settings
+
+
+def _for_backend(config_values: Mapping[str, Any], typed: Mapping[str, Any]) -> dict[str, Any]:
+    """The config values without those that belong to a backend other than the one typed."""
+    values = dict(config_values)
+    configured, chosen = values.get("backend"), typed.get("backend")
+    if configured is None or chosen in (None, configured):
+        return values
+    ignored = [key for key in BACKEND_KEYS if values.pop(key, None) is not None and key not in typed]
+    if ignored:
+        names = ", ".join(ignored)
+        log.info("Not using %s from the config file: set for %s, not %s", names, configured, chosen)
+    return values
 
 
 def apply_backend_defaults(settings: Settings) -> None:

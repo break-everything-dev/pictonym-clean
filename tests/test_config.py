@@ -69,6 +69,20 @@ def test_precedence_cli_over_config_over_default(tmp_path):
     assert settings.candidates == 3  # default
 
 
+def test_config_url_model_and_key_belong_to_the_configured_backend():
+    config = {"backend": "openai", "url": "http://server:8080/v1", "model": "local", "api_key_env": "MY_KEY"}
+    config["workers"] = 2
+    settings = build_settings("assess", {**BASE, "backend": "anthropic"}, config)
+    assert settings.url == "https://api.anthropic.com" and settings.api_key_env == "ANTHROPIC_API_KEY"
+    assert settings.model != "local" and settings.workers == 2
+    # Nothing is dropped for the same backend, or when the file names none.
+    same = build_settings("assess", {**BASE, "backend": "openai"}, config)
+    assert same.url == "http://server:8080/v1" and same.model == "local"
+    del config["backend"]
+    unnamed = build_settings("assess", {**BASE, "backend": "openai"}, config)
+    assert unnamed.url == "http://server:8080/v1"
+
+
 def test_url_must_be_http():
     with pytest.raises(ConfigError, match="url must look like") as error:
         build_settings("assess", {**BASE, "model": "m", "url": "me:hunter2@localhost:11434"}, {})

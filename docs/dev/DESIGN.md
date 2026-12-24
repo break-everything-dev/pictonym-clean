@@ -92,7 +92,9 @@ Config file (read by `assess` only, so a broken one never blocks `rename` or
 `~/.config/pictonym/config.toml`) or `--config PATH`. Keys are the long
 option names with dashes turned into underscores (`backend = "ollama"`,
 `model = "..."`, `max_words = 3`). Precedence: command line > config file >
-built-in default. Unknown keys produce a warning, not an error.
+built-in default. Unknown keys produce a warning, not an error. `url`,
+`model` and `api_key_env` belong to the `backend` the file names and are ignored
+with another `--backend` on the command line.
 
 Exit codes: `0` success; `1` runtime error (backend unreachable, invalid
 plan...); `2` usage error (command line, config file, prompt templates);
