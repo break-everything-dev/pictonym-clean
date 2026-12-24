@@ -23,6 +23,11 @@ MIME_TYPE = "image/jpeg"
 # Transparent areas are flattened onto mid-grey: neutral for both light and dark images.
 BACKGROUND = (128, 128, 128)
 HEIF_EXTENSIONS = frozenset({".heic", ".heif"})
+# How to add HEIC support to an installed Pictonym, for both ways the README installs it.
+HEIF_HINT = (
+    "HEIC/HEIF images need the pillow-heif package. Add it with `pipx inject pictonym pillow-heif`, "
+    "or `pip install pillow-heif` in the virtual environment Pictonym runs in"
+)
 
 _heif_checked = False
 _heif_available = False
@@ -40,6 +45,7 @@ def _heif_support() -> bool:
         try:
             from pillow_heif import register_heif_opener  # optional dependency
         except ImportError:
+            log.warning("%s", HEIF_HINT)  # once; each image then fails with a short reason
             _heif_available = False
         else:
             register_heif_opener()
@@ -53,7 +59,7 @@ def prepare_image(path: Path, max_side: int) -> tuple[bytes, str]:
     Raises :class:`ImageError` if the file cannot be read as an image.
     """
     if path.suffix.lower() in HEIF_EXTENSIONS and not _heif_support():
-        raise ImageError("HEIC/HEIF needs the optional pillow-heif package (pip install 'pictonym[heif]')")
+        raise ImageError("HEIC/HEIF needs the pillow-heif package")
     try:
         with Image.open(path) as img:
             # For big JPEGs, let the decoder skip detail we would throw away anyway.

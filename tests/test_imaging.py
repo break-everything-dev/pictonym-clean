@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sys
 from pathlib import Path
 
 import pytest
@@ -114,12 +115,23 @@ def test_too_large_image(tmp_path, monkeypatch):
         prepare_image(path, 1024)
 
 
-def test_heic_without_plugin_says_how_to_enable_it(tmp_path, monkeypatch):
-    monkeypatch.setattr(imaging, "_heif_support", lambda: False)
+def test_heic_without_plugin_says_how_to_enable_it(tmp_path, monkeypatch, caplog):
+    monkeypatch.setitem(sys.modules, "pillow_heif", None)  # makes the import fail
+    monkeypatch.setattr(imaging, "_heif_checked", False)
+    monkeypatch.setattr(imaging, "_heif_available", False)
     path = tmp_path / "photo.heic"
     path.write_bytes(b"\x00\x00\x00\x18ftypheic")
-    with pytest.raises(ImageError, match=r"pip install 'pictonym\[heif\]'"):
-        prepare_image(path, 1024)
+    for _ in range(2):
+        with pytest.raises(ImageError, match="needs the pillow-heif package"):
+            prepare_image(path, 1024)
+    assert [r.getMessage() for r in caplog.records] == [imaging.HEIF_HINT]  # the how-to is said once
+
+
+def test_heic_hint_installs_only_pillow_heif():
+    # Pictonym is not on the package index, so no command may ask pip for it by name.
+    assert "pipx inject pictonym pillow-heif" in imaging.HEIF_HINT
+    assert "pip install pillow-heif" in imaging.HEIF_HINT
+    assert "pip install pictonym" not in imaging.HEIF_HINT and "pictonym[" not in imaging.HEIF_HINT
 
 
 def test_missing_file(tmp_path):

@@ -33,9 +33,19 @@ Pictonym needs Python 3.11 or newer.
 pipx install git+https://github.com/break-everything-dev/pictonym
 # or, inside a virtual environment:
 pip install git+https://github.com/break-everything-dev/pictonym
-# HEIC/HEIF support:
-pip install "pictonym[heif] @ git+https://github.com/break-everything-dev/pictonym"
 ```
+
+For HEIC/HEIF images, add the `pillow-heif` package:
+
+```sh
+pipx inject pictonym pillow-heif      # if you installed with pipx
+pip install pillow-heif               # in the same virtual environment otherwise
+```
+
+It is a separate project that Pictonym neither includes nor needs for other
+formats. Its ready-made packages contain GPL and LGPL libraries (x265,
+libheif, libde265), so its authors label them GPLv2 as a whole. That only
+matters if you pass on a bundle that contains it.
 
 ## Quick start with Ollama
 
