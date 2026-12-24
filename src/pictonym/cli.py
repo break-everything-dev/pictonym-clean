@@ -9,6 +9,7 @@ error, 3 finished but some images failed, 130 interrupted.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import difflib
 import logging
 import os
@@ -45,7 +46,7 @@ from pictonym.constants import (
     EXIT_USAGE,
     STATE_DIR_NAME,
 )
-from pictonym.logs import iso_now, run_timestamp, setup_logging, shutdown_logging
+from pictonym.logs import RunLog, iso_now, open_log_file, run_timestamp, setup_logging, shutdown_logging
 from pictonym.plan import FAILED, PLANNED, UNCHANGED, Item, Plan, save_plan
 from pictonym.prompts import PromptError, build_prompts
 from pictonym.resolve import resolve_targets
@@ -356,18 +357,14 @@ def main(argv: list[str] | None = None) -> int:
 
     timestamp = run_timestamp()
     try:
-        log_path = setup_logging(
+        run_log = setup_logging(
             state_dir, args.command, verbose=bool(args.verbose), quiet=bool(args.quiet), timestamp=timestamp
         )
     except OSError as exc:
-        print(
-            f"pictonym {args.command}: error: cannot create the state folder {state_dir} "
-            f"({exc.strerror or exc}); choose another place with --state-dir PATH",
-            file=sys.stderr,
-        )
+        print(f"pictonym {args.command}: error: {_state_dir_problem(state_dir, exc)}", file=sys.stderr)
         return EXIT_ERROR
     try:
-        return _run_command(args, folder, state_dir, timestamp, log_path)
+        return _run_command(args, folder, state_dir, timestamp, run_log)
     finally:
         shutdown_logging()
 
@@ -377,8 +374,15 @@ def _usage_error(command: str, message: str) -> int:
     return EXIT_USAGE
 
 
+def _state_dir_problem(state_dir: Path, exc: OSError) -> str:
+    return (
+        f"cannot create the state folder {state_dir} ({exc.strerror or exc}); "
+        "choose another place with --state-dir PATH"
+    )
+
+
 def _run_command(
-    args: argparse.Namespace, folder: Path, state_dir: Path, timestamp: str, log_path: Path
+    args: argparse.Namespace, folder: Path, state_dir: Path, timestamp: str, run_log: RunLog
 ) -> int:
     """Load settings and run one command, turning errors into exit codes."""
     command = args.command
@@ -412,14 +416,15 @@ def _run_command(
                 api_key_env=settings.api_key_env,
                 timeout=settings.timeout,
             )
-            return run_assess(settings, backend, timestamp=timestamp, log_path=log_path)
+            return run_assess(settings, backend, timestamp=timestamp)
         if command == "rename":
             code = apply.run_rename(
                 settings.plan, folder, state_dir, yes=settings.yes, dry_run=settings.dry_run
             )
         else:
             code = apply.run_undo(settings.journal, folder, state_dir, yes=settings.yes)
-        log.info("Log: %s", log_path)
+        if run_log.path is not None:
+            log.info("Log: %s", run_log.path)
         return code
     except KeyboardInterrupt:
         log.warning("%s", _interrupted_message(command, folder))
@@ -427,7 +432,10 @@ def _run_command(
     except Exception as exc:  # last resort: a short message instead of a traceback
         # The traceback goes to the log file only; the key is removed from the message just in case.
         log.debug("unexpected error", exc_info=True)
-        log.error("unexpected error: %s (details in %s)", clean_text(str(exc), (api_key,)), log_path)
+        with contextlib.suppress(OSError):
+            run_log.open()
+        details = f" (details in {run_log.path})" if run_log.path else ""
+        log.error("unexpected error: %s%s", clean_text(str(exc), (api_key,)), details)
         return EXIT_ERROR
 
 
@@ -462,7 +470,6 @@ def run_assess(
     out: IO[str] | None = None,
     *,
     timestamp: str | None = None,
-    log_path: Path | None = None,
 ) -> int:
     """Assess every image in ``settings.folder`` with ``backend`` and write a plan.
 
@@ -500,6 +507,11 @@ def run_assess(
     if not files:
         return _no_images(base_dir, settings)
 
+    try:
+        log_path = open_log_file()
+    except OSError as exc:
+        log.error("%s", _state_dir_problem(state_dir, exc))
+        return EXIT_ERROR
     try:
         backend.check()
     except BackendError as exc:

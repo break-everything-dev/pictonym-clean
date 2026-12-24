@@ -534,4 +534,44 @@ def test_main_rename_and_undo_dispatch(folder, monkeypatch, capsys):
     assert rename_args == (None, folder.resolve(), folder.resolve() / ".pictonym")
     assert rename_kwargs == {"yes": False, "dry_run": True}
     assert undo_kwargs == {"yes": True}
-    assert len(list((folder / ".pictonym" / "logs").glob("*-rename.log"))) == 1
+
+
+@pytest.mark.parametrize(
+    ("argv", "code"),
+    [
+        (["assess"], EXIT_USAGE),  # no --model
+        (["assess", "--model", "m", "--url", "localhost:11434"], EXIT_USAGE),  # no http://
+        (["rename"], EXIT_ERROR),  # no plan
+        (["rename", "--dry-run"], EXIT_ERROR),
+        (["undo"], EXIT_OK),  # nothing to undo
+    ],
+)
+def test_a_run_that_does_nothing_leaves_nothing_behind(folder, argv, code, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(folder / "no-config-here"))
+    monkeypatch.setattr(cli.OllamaBackend, "list_models", lambda self, attempts=3: [])
+    before = sorted(folder.rglob("*"))
+    assert cli.main([argv[0], str(folder), *argv[1:]]) == code
+    assert sorted(folder.rglob("*")) == before
+    assert "Log:" not in capsys.readouterr().err
+
+
+def test_every_run_is_logged_once_there_is_a_state_folder(folder, use_stub):
+    use_stub(StubBackend())
+    logs = folder / ".pictonym" / "logs"
+    assert cli.main(["assess", str(folder), "--model", "m"]) == EXIT_PARTIAL
+    [assess_log] = logs.iterdir()
+    assert "Found 5 image(s)" in assess_log.read_text(encoding="utf-8")  # said before the file existed
+    assert cli.main(["rename", str(folder), "--dry-run"]) == EXIT_OK
+    assert cli.main(["undo", str(folder)]) == EXIT_OK
+    assert len(list(logs.glob("*-rename.log"))) == len(list(logs.glob("*-undo.log"))) == 1
+
+
+def test_unexpected_error_details_are_kept(folder, monkeypatch, capsys):
+    def explode(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cli.apply, "run_undo", explode)
+    assert cli.main(["undo", str(folder)]) == EXIT_ERROR
+    [log_file] = (folder / ".pictonym" / "logs").iterdir()
+    assert str(log_file) in capsys.readouterr().err
+    assert "Traceback" in log_file.read_text(encoding="utf-8")

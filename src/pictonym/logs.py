@@ -4,6 +4,10 @@
   more runs in the same second) at DEBUG level, each
   line ``2026-12-19T10:15:00.123+00:00 LEVEL logger: message`` (local time
   with UTC offset and milliseconds).
+  The file is created once the state folder exists: right away in a folder
+  Pictonym has worked in before, otherwise when the run has something to
+  keep there (:func:`open_log_file`). A run that stops before that, such as a
+  mistyped command, leaves nothing behind.
 * Console: stderr at INFO (DEBUG with ``-v``, WARNING with ``-q``). Warnings
   and errors are prefixed so they stand out. Results tables go to stdout and
   are not logged here.
@@ -78,6 +82,57 @@ def setup_console(verbose: bool = False, quiet: bool = False) -> None:
     logger.addHandler(console)
 
 
+class RunLog(logging.Handler):
+    """The log file of one run, created only when the state folder exists.
+
+    Until then records wait in memory; :meth:`open` writes them out. If the
+    state folder never appears, nothing is written.
+    """
+
+    def __init__(self, state_dir: Path, stem: str) -> None:
+        super().__init__(logging.DEBUG)
+        self.path: Path | None = None  # set once the file exists
+        self._state_dir = state_dir
+        self._stem = stem
+        self._waiting: list[logging.LogRecord] = []
+        self._file: logging.FileHandler | None = None
+
+    def open(self) -> None:
+        """Create ``STATE/logs`` and the file, unless already done. Raises ``OSError`` if it cannot."""
+        if self._file is not None:
+            return
+        log_dir = self._state_dir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        path = log_dir / f"{self._stem}.log"
+        number = 2
+        while path.exists():  # a second run in the same second gets its own file
+            path = log_dir / f"{self._stem}-{number}.log"
+            number += 1
+        # backslashreplace: a file name that is not valid UTF-8 must not break logging.
+        self._file = logging.FileHandler(path, mode="a", encoding="utf-8", errors="backslashreplace")
+        self._file.setFormatter(IsoFormatter(FILE_FORMAT))
+        self.path = path
+        for record in self._waiting:
+            self._file.handle(record)
+        self._waiting.clear()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self._file is None and self._state_dir.is_dir():  # created by this run meanwhile
+            try:
+                self.open()
+            except OSError:
+                self.handleError(record)
+        if self._file is None:
+            self._waiting.append(record)
+        else:
+            self._file.handle(record)
+
+    def close(self) -> None:
+        if self._file is not None:
+            self._file.close()
+        super().close()
+
+
 def setup_logging(
     state_dir: Path,
     command: str,
@@ -85,26 +140,30 @@ def setup_logging(
     verbose: bool = False,
     quiet: bool = False,
     timestamp: str | None = None,
-) -> Path:
-    """Configure console and file logging for one run and return the log file path.
+) -> RunLog:
+    """Configure console and file logging for one run and return the run's log.
 
-    Creates ``STATE/logs`` if needed; raises ``OSError`` if it cannot.
+    In a folder with a state folder the file is opened at once; raises
+    ``OSError`` if it cannot be.
     """
     setup_console(verbose, quiet)
-    log_dir = state_dir / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"{timestamp or run_timestamp()}-{command}"
-    log_path = log_dir / f"{stem}.log"
-    number = 2
-    while log_path.exists():  # a second run in the same second gets its own file
-        log_path = log_dir / f"{stem}-{number}.log"
-        number += 1
-    # backslashreplace: a file name that is not valid UTF-8 must not break logging.
-    file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8", errors="backslashreplace")
-    file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(IsoFormatter(FILE_FORMAT))
-    logging.getLogger(LOGGER_NAME).addHandler(file_handler)
-    return log_path
+    run_log = RunLog(state_dir, f"{timestamp or run_timestamp()}-{command}")
+    if state_dir.exists():
+        run_log.open()
+    logging.getLogger(LOGGER_NAME).addHandler(run_log)
+    return run_log
+
+
+def open_log_file() -> Path | None:
+    """Create the run's log file now (and the state folder with it) and return its path.
+
+    Raises ``OSError`` if it cannot; ``None`` if no log was set up.
+    """
+    for handler in logging.getLogger(LOGGER_NAME).handlers:
+        if isinstance(handler, RunLog):
+            handler.open()
+            return handler.path
+    return None
 
 
 def shutdown_logging() -> None:

@@ -117,6 +117,11 @@ files are ISO 8601 with UTC offset. The scanner always skips the state
 folder (and any folder named `.pictonym`). If the state folder is outside
 `FOLDER` (via `--state-dir`), nothing changes.
 
+The folder is created when a run first has something to keep: `assess` once
+it has images to look at and may send them, `rename` and `undo` with their
+journal. A run that ends before that (usage error, no plan, nothing to undo,
+a "no" before anything was contacted) leaves nothing behind.
+
 ## Pipeline
 
 ```
@@ -440,7 +445,8 @@ before `rename`; `rename` re-validates everything.
 ### Logging (`logs.py`)
 
 * One log file per run: `STATE/logs/<timestamp>-<command>.log`, level DEBUG,
-  format `2026-12-19T10:15:00.123+00:00 LEVEL module: message`.
+  format `2026-12-19T10:15:00.123+00:00 LEVEL module: message`. The file is
+  created together with the state folder; until then its lines wait in memory.
 * Console: INFO to stderr (DEBUG with `-v`, WARNING with `-q`); the result
   table goes to stdout.
 * Logged: settings (without secrets), every file decision, each model call

@@ -167,7 +167,9 @@ The command line wins over the config file.
 
 ## Where things are kept
 
-Pictonym writes only inside `FOLDER/.pictonym/` (or `--state-dir`):
+Pictonym writes only inside `FOLDER/.pictonym/` (or `--state-dir`). The
+folder is created when `assess` starts looking at images; a command that does
+nothing, such as a mistyped one, leaves no trace.
 
 | Path | What |
 | --- | --- |
