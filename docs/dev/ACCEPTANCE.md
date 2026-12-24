@@ -326,10 +326,12 @@ names, paths or details of the machine.
   .tif .tiff .avif`, plus upper-case `.JPG .PNG .WEBP`, plus one `.heic`.
 * Expect: all get names, and extensions are kept but lower-cased. The stub
   log shows every image arrived as JPEG, longest side ≤ 1024 px (or
-  `--max-side`). Without the optional `heif` extra, the `.heic` file is
-  `failed` with a reason that says how to enable it
-  (`pip install 'pictonym[heif]'`). The rest of the run is fine, exit 3.
-  With the extra installed, it gets a normal name.
+  `--max-side`), without EXIF, GPS or comments from the original. Without
+  the optional `pillow-heif` package, the `.heic` file is `failed`, and one
+  warning says how to add the package for a pipx and for a virtual
+  environment install. Neither command asks the package index for `pictonym`.
+  The rest of the run is fine, exit 3. With the package installed, the file
+  gets a normal name.
 
 ### 20. Corrupt and fake images
 **MUST** · stub

@@ -145,6 +145,8 @@ the conversion step that lets any model see any format.
 * Animated images: first frame.
 * Downscale so the longest side is at most `--max-side` (never upscale).
 * Flatten transparency onto a mid-grey background; convert to RGB.
+* Copy the pixels into a new image, so nothing embedded in the file (EXIF,
+  GPS, comments, XMP, colour profiles) can go along; a test checks this.
 * Encode JPEG, quality 90. Return `(bytes, "image/jpeg")`.
 * Pillow failures raise `ImageError` with a short reason; the image gets
   status `failed` and the run continues.
@@ -471,7 +473,7 @@ src/pictonym/
   config.py        Settings dataclass, defaults, TOML config loading
   logs.py          logging setup (file + console)
   scanner.py       find images, fingerprints
-  imaging.py       load/convert/downscale -> JPEG bytes
+  imaging.py       load/convert/downscale -> JPEG bytes, pixels only
   prompts.py       load + render templates, schema, prompt_hash
   prompts/system.txt, prompts/naming.txt
   analysis.py      assess one image: cache -> backend -> parse/validate

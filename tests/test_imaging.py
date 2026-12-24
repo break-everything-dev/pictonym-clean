@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 from pictonym import imaging
 from pictonym.imaging import ImageError, prepare_image
@@ -132,6 +132,38 @@ def test_heic_hint_installs_only_pillow_heif():
     assert "pipx inject pictonym pillow-heif" in imaging.HEIF_HINT
     assert "pip install pillow-heif" in imaging.HEIF_HINT
     assert "pip install pictonym" not in imaging.HEIF_HINT and "pictonym[" not in imaging.HEIF_HINT
+
+
+def private_exif() -> Image.Exif:
+    exif = Image.Exif()
+    exif[0x010F] = "PRIVATE camera maker"
+    exif[0x9286] = "PRIVATE user comment"
+    exif.get_ifd(0x8825).update({1: "N", 2: (12.0, 34.0, 56.0), 3: "E", 4: (1.0, 2.0, 3.0)})  # GPS
+    return exif
+
+
+@pytest.mark.parametrize("name", ["photo.jpg", "photo.png", "photo.webp", "photo.tiff", "anim.gif"])
+def test_only_pixels_are_sent(tmp_path, name):
+    path = tmp_path / name
+    options = {} if name.endswith(".gif") else {"exif": private_exif(), "dpi": (72, 72)}
+    if name.endswith((".jpg", ".webp", ".png")):
+        options["icc_profile"] = b"PRIVATE profile"
+    if name.endswith((".jpg", ".webp")):
+        options["xmp"] = b"<x:xmpmeta>PRIVATE</x:xmpmeta>"
+    if name.endswith((".jpg", ".gif")):
+        options["comment"] = b"PRIVATE note"
+    if name.endswith(".png"):
+        text = PngImagePlugin.PngInfo()
+        text.add_text("Comment", "PRIVATE text")
+        options["pnginfo"] = text
+    Image.new("RGB", (90, 60), "teal").save(path, **options)
+    assert b"PRIVATE" in path.read_bytes()  # the test file really holds it
+
+    data, _mime = prepare_image(path, 1024)
+    assert b"PRIVATE" not in data and b"Exif" not in data
+    with Image.open(io.BytesIO(data)) as sent:
+        assert not sent.getexif() and "comment" not in sent.info and "icc_profile" not in sent.info
+        assert {segment for segment, _content in sent.applist} == {"APP0"}  # the JPEG header itself
 
 
 def test_missing_file(tmp_path):

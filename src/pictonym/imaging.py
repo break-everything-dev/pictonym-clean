@@ -4,6 +4,9 @@ Every image is converted to a JPEG before it is sent, whatever its format
 and whatever the backend, so any model can look at any format Pillow can
 read. The original file is only read, never modified.
 
+Only the pixels are sent. Whatever else the file holds (EXIF with camera and
+GPS data, comments, XMP, colour profiles, thumbnails) stays here.
+
 HEIC/HEIF files need the optional ``pillow-heif`` package; without it they
 fail with a clear message instead of crashing the run.
 """
@@ -67,7 +70,7 @@ def prepare_image(path: Path, max_side: int) -> tuple[bytes, str]:
             img.load()  # first frame of animated images; forces decoding errors to show here
             image = ImageOps.exif_transpose(img)
             image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)  # never upscales
-            image = to_rgb(image)
+            image = pixels_only(to_rgb(image))
             buffer = io.BytesIO()
             image.save(buffer, format="JPEG", quality=JPEG_QUALITY)
     except Image.DecompressionBombError:
@@ -80,6 +83,13 @@ def prepare_image(path: Path, max_side: int) -> tuple[bytes, str]:
         log.debug("Pillow failed on %s", path, exc_info=True)
         raise ImageError(f"cannot read image ({_short(exc)})") from None
     return buffer.getvalue(), MIME_TYPE
+
+
+def pixels_only(image: Image.Image) -> Image.Image:
+    """A copy without any embedded data. Pillow would otherwise pass some of it on (JPEG comments)."""
+    clean = Image.new(image.mode, image.size)
+    clean.paste(image)
+    return clean
 
 
 def to_rgb(image: Image.Image) -> Image.Image:
