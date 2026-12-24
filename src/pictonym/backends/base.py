@@ -8,6 +8,10 @@ The HTTP helpers here retry connection errors, 429 and 5xx with exponential
 backoff, raise :class:`BackendError` for other failures, and never log
 request bodies. Every server message is redacted (API keys, base64 data)
 before it is shortened, logged or stored.
+
+Images and keys go to the configured host and nowhere else: a redirect to
+another host is refused, and a server on this computer is always reached
+directly, even if the environment names a proxy.
 """
 
 from __future__ import annotations
@@ -18,8 +22,11 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import urljoin, urlsplit
 
 import requests
+
+from pictonym.urls import address_of, hide_url_login, is_this_computer
 
 log = logging.getLogger(__name__)
 
@@ -69,7 +76,7 @@ class BackendError(Exception):
     """
 
     def __init__(self, message: str, *, status: int | None = None, fatal: bool = False) -> None:
-        super().__init__(message)
+        super().__init__(hide_url_login(message))
         self.status = status
         self.fatal = fatal
 
@@ -158,6 +165,35 @@ def _read_timeout(url: str, timeout: float) -> BackendError:
     )
 
 
+class _SameHostSession(requests.Session):
+    """A session that never follows a redirect to another host, or from https to http.
+
+    The user was told which address the images and the API key go to; a
+    redirect must not quietly send them somewhere else.
+    """
+
+    def get_redirect_target(self, resp: requests.Response) -> str | None:
+        target = super().get_redirect_target(resp)
+        if target is None:
+            return None
+        old, new = urlsplit(resp.url), urlsplit(urljoin(resp.url, target))
+        if new.hostname != old.hostname or (old.scheme == "https" and new.scheme != "https"):
+            raise BackendError(
+                f"{address_of(resp.url)} redirects to {address_of(new.geturl())}; nothing was sent there. "
+                "If that is the right server, give its address with --url",
+                status=resp.status_code,
+                fatal=True,
+            )
+        return target
+
+
+def _request(method: str, url: str, **options: Any) -> requests.Response:
+    """One HTTP request. A server on this computer is reached directly, never through a proxy."""
+    proxies = {"no_proxy": urlsplit(url).hostname} if is_this_computer(url) else None
+    with _SameHostSession() as session:
+        return session.request(method, url, proxies=proxies, **options)
+
+
 def _is_retryable(status: int) -> bool:
     return status == 429 or status >= 500
 
@@ -195,7 +231,7 @@ def send(
     for attempt in range(1, attempts + 1):
         started = time.monotonic()
         try:
-            response = requests.request(
+            response = _request(
                 method, url, json=json_body, headers=headers, timeout=(CONNECT_TIMEOUT, timeout)
             )
         except requests.ReadTimeout:

@@ -474,6 +474,7 @@ src/pictonym/
   logs.py          logging setup (file + console)
   scanner.py       find images, fingerprints
   imaging.py       load/convert/downscale -> JPEG bytes, pixels only
+  urls.py          check a URL, tell this computer from others, hide logins
   prompts.py       load + render templates, schema, prompt_hash
   prompts/system.txt, prompts/naming.txt
   analysis.py      assess one image: cache -> backend -> parse/validate

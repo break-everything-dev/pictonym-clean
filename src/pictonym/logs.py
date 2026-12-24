@@ -19,6 +19,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from pictonym.urls import hide_url_login
+
 LOGGER_NAME = "pictonym"
 FILE_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
@@ -34,7 +36,10 @@ def iso_now() -> str:
 
 
 class IsoFormatter(logging.Formatter):
-    """Formats record times as ISO 8601 with milliseconds and the UTC offset."""
+    """Formats record times as ISO 8601 with milliseconds and the UTC offset; hides logins in URLs."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return hide_url_login(super().format(record))
 
     def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
         return datetime.fromtimestamp(record.created).astimezone().isoformat(timespec="milliseconds")
@@ -44,7 +49,7 @@ class ConsoleFormatter(logging.Formatter):
     """Plain message for INFO and DEBUG; ``warning:`` / ``error:`` prefix above that."""
 
     def format(self, record: logging.LogRecord) -> str:
-        message = super().format(record)
+        message = hide_url_login(super().format(record))
         if record.levelno >= logging.ERROR:
             return f"error: {message}"
         if record.levelno >= logging.WARNING:

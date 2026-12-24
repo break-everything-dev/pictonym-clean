@@ -28,6 +28,7 @@ from typing import Any
 
 from pictonym.backends import BACKENDS
 from pictonym.naming import STYLES
+from pictonym.urls import check_url
 
 log = logging.getLogger(__name__)
 
@@ -240,7 +241,8 @@ def build_settings(command: str, cli_values: Mapping[str, Any], config_values: M
     """Merge config values and command-line values (``None`` = not given) into Settings.
 
     Fills in the backend's default URL, model and API key variable, and
-    raises :class:`ConfigError` when ``assess`` has no model to use.
+    raises :class:`ConfigError` when ``assess`` has no model to use or the
+    address is not a plain ``http(s)://`` one.
     """
     known = {f.name for f in fields(Settings)}
     values: dict[str, Any] = {"command": command}
@@ -248,8 +250,13 @@ def build_settings(command: str, cli_values: Mapping[str, Any], config_values: M
     values.update({k: v for k, v in cli_values.items() if k in known and v is not None})
     settings = Settings(**values)
     apply_backend_defaults(settings)
-    if command == "assess" and not settings.model:
-        raise MissingModelError(settings.backend, settings.url or "")
+    if command == "assess":
+        try:
+            check_url(settings.url)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+        if not settings.model:
+            raise MissingModelError(settings.backend, settings.url)
     return settings
 
 

@@ -524,3 +524,50 @@ def test_no_key_or_image_data_in_logs(stub, waits, caplog):
     assert SECRET not in everything
     assert IMAGE_B64[:40] not in everything
     assert "POST" in caplog.text  # requests are logged, just without their bodies
+
+
+# --------------------------------------------------------------------------- where requests may go
+
+
+def test_redirect_to_another_host_is_refused(stub):
+    elsewhere = StubServer()
+    try:
+        target = elsewhere.url.replace("127.0.0.1", "localhost") + "/v1/messages"
+        stub.default("/v1/messages", Reply(307, {}, headers={"Location": target}))
+        backend = AnthropicBackend(url=stub.url, model="m", api_key=SECRET)
+        with pytest.raises(BackendError, match="redirects to http://localhost:") as error:
+            backend.generate(request())
+        assert error.value.fatal and "--url" in str(error.value)
+        assert not elsewhere.requests  # neither the key nor the image got there
+    finally:
+        elsewhere.close()
+
+
+def test_redirect_on_the_same_host_is_followed(stub):
+    stub.default("/v1/messages", Reply(307, {}, headers={"Location": "/v2/messages"}))
+    stub.default("/v2/messages", Reply(200, {"content": [{"type": "text", "text": "hello"}]}))
+    backend = AnthropicBackend(url=stub.url, model="m", api_key=SECRET)
+    assert backend.generate(request()) == "hello"
+    assert stub.to("/v2/messages")[0]["body"]["messages"]  # the POST and its body survive
+
+
+def test_server_on_this_computer_is_never_reached_through_a_proxy(stub, monkeypatch):
+    proxy = StubServer()
+    try:
+        monkeypatch.delenv("NO_PROXY")
+        monkeypatch.delenv("no_proxy", raising=False)
+        for variable in ("HTTP_PROXY", "http_proxy", "ALL_PROXY"):
+            monkeypatch.setenv(variable, proxy.url)
+        stub.default("/api/chat", Reply(200, {"message": {"content": "hello"}}))
+        for url in (stub.url, stub.url.replace("127.0.0.1", "localhost")):
+            assert OllamaBackend(url=url, model="m").generate(request()) == "hello"
+        assert not proxy.requests
+    finally:
+        proxy.close()
+
+
+def test_url_login_is_not_in_error_messages():
+    backend = OllamaBackend(url="http://me:hunter2@127.0.0.1:9", model="m")
+    with pytest.raises(BackendError) as error:
+        backend.list_models(attempts=1)
+    assert "127.0.0.1:9" in str(error.value) and "hunter2" not in str(error.value)

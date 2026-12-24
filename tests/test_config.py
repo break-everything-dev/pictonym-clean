@@ -69,6 +69,14 @@ def test_precedence_cli_over_config_over_default(tmp_path):
     assert settings.candidates == 3  # default
 
 
+def test_url_must_be_http():
+    with pytest.raises(ConfigError, match="url must look like") as error:
+        build_settings("assess", {**BASE, "model": "m", "url": "me:hunter2@localhost:11434"}, {})
+    assert "hunter2" not in str(error.value)
+    upper = build_settings("assess", {**BASE, "model": "m", "url": "HTTPS://host/v1"}, {})
+    assert upper.url == "HTTPS://host/v1"
+
+
 def test_explicit_url_and_key_variable_are_kept():
     settings = build_settings(
         "assess",
