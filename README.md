@@ -230,8 +230,10 @@ nothing, such as a mistyped one, leaves no trace.
 | `logs/<time>-<command>.log` | timestamped log of each run, including the model's raw answers |
 | `cache.jsonl` | model answers, so reruns and interrupted runs don't ask twice |
 
-Delete the folder whenever you like; you only lose the cache and the
-ability to undo.
+Nothing in there is deleted automatically. Old logs, plans and journals are
+small and safe to delete; so is the whole folder, and then you only lose
+the cache and the ability to undo. The exception: if a rename was cut short
+by a crash, run `pictonym undo FOLDER` first (see [Uninstall](#uninstall)).
 
 ## Safety
 
@@ -263,6 +265,37 @@ See [docs/models.md](docs/models.md). In short: any vision model works.
 Bigger models give more specific names; small ones are fast and fine for
 obvious subjects.
 
+## Uninstall
+
+First, make sure no rename was cut short: a crash in the middle of one can
+leave images under hidden names starting with `.pictonym-tmp-`. This lists
+them (use the folder you keep your pictures in):
+
+```sh
+find ~/Pictures -name '.pictonym-tmp-*'
+```
+
+If it finds any, run `pictonym undo FOLDER` for that folder before you remove
+anything. Then:
+
+```sh
+pipx uninstall pictonym        # if you installed with pipx
+pip uninstall pictonym         # in the virtual environment otherwise
+```
+
+Pictonym changes nothing else on your system. These stay behind until you
+remove them:
+
+| What | Where | To remove it |
+| --- | --- | --- |
+| Plans, journals, logs and cached answers | `.pictonym/` in each folder you ran it on (or your `--state-dir`) | `find ~/Pictures -type d -name .pictonym` lists them; delete the ones you don't need |
+| Your config file, if you made one | `~/.config/pictonym/` | delete the folder |
+| Pillow, requests and what they need | the virtual environment | `pip uninstall` leaves them: delete the environment. pipx removes them |
+| Models you downloaded for Ollama | Ollama's own storage, often several GB | `ollama rm MODEL` |
+| `compare-out/` | where you ran `scripts/compare_models.py` | delete the folder |
+
+Your images keep their new names.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), the design in
@@ -272,3 +305,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), the design in
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
+
+Pictonym is an independent project. It is not affiliated with, endorsed by or
+sponsored by Ollama, OpenAI, Anthropic, Alibaba, Google or any other company,
+service or model mentioned here; their names belong to them and are used only
+to say what Pictonym works with. Models and services come with their own
+licences and terms.

@@ -23,7 +23,7 @@ thinking off, but the instruct variants are faster and more predictable.
 | --- | --- | --- | --- |
 | 3–4 GB | `qwen3-vl:2b-instruct` | 1.9 GB | Tested on 30 free stock photos: 28 good names. But its scores are bunched (often 90/90/90), its alternatives are sometimes near-duplicates, and it reads logos too readily. Usable on a CPU. |
 | 4–6 GB | `qwen3-vl:4b-instruct` | 3.3 GB | Tested on 6 of the same photos: slightly more specific names than 2B, genuinely different alternatives, well-spread scores (95/85/75) and short rationales, so clashes are settled on real differences. About twice as slow as 2B. |
-| 8 GB | `qwen3-vl:8b-instruct` | 6.2 GB | Not tested by us yet. Widely recommended as the strongest vision model in this size class. |
+| 8 GB | `qwen3-vl:8b-instruct` | 6.2 GB | Not tested by us yet. |
 | 8 GB | `gemma4:e4b` | 6.6 GB | Not tested by us yet. |
 | 12 GB and up | `gemma4:12b` | 7.7 GB | Not tested by us yet. |
 | 24 GB and up | `qwen3-vl:30b-a3b-instruct` | 20 GB | Not tested by us yet. |

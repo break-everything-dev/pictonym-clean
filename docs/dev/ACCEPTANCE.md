@@ -774,6 +774,52 @@ names, paths or details of the machine.
 
 ---
 
+### 60. The user knows where the images go
+**MUST** · stub / real
+
+* Run in a terminal: (a) `--model <model>` with a local Ollama; (b) the same
+  with `-q` and `url` in the config file pointing at another computer;
+  (c) `--backend openai --model <model>` with `--url` forgotten; (d) (c) again
+  with `--yes`; (e) (c) again with input from `/dev/null`; (f) a cloud model on
+  the local Ollama.
+* Expect: every run names the address and the number of images before
+  anything is sent, and says whether an API key goes along. (a) says "this
+  computer" and does not ask. (b) and (c) warn, say where the address comes
+  from and ask; answering `n` sends nothing, not even the key, leaves no
+  state folder and ends with exit 1. With stderr sent to a file, or in the
+  background, nothing waits for an answer. (d) and (e) warn and go on. (f) says that Ollama passes the
+  images on, and asks. `http://` to another computer gets an extra warning.
+
+### 61. Only the picture is sent
+**MUST** · stub
+
+* Setup: a JPEG with EXIF (including a GPS position), a comment and XMP; a
+  PNG with a text comment. Run with `--organize` and some existing folders.
+* Expect: the stub received none of that data and no file name or path. It
+  did receive the names of the existing folders, as the README says.
+
+### 62. A drive without hard links
+**SHOULD** · either
+
+* Run: assess, rename and undo on a FAT or exFAT drive.
+* Expect: all work. The log says once that new names are only checked right
+  before each move, and the README explains what that means.
+
+### 63. A command that does nothing leaves nothing behind
+**MUST** · either
+
+* Run, in a folder Pictonym never worked in: assess without `--model`,
+  `rename`, `rename --dry-run`, `undo`.
+* Expect: a clear message each time, and no `.pictonym` folder.
+
+### 64. Uninstalling
+**SHOULD** · either
+
+* Run: follow the README's "Uninstall" section for a pipx and for a virtual
+  environment install.
+* Expect: the package is gone, and everything the section lists as staying
+  behind, and nothing else, is still there.
+
 ## Usability expectations
 
 * **Help that teaches.** Each command's `--help` shows defaults and a worked
@@ -784,7 +830,7 @@ names, paths or details of the machine.
   option that fixes it. No Python traceback unless `-v`.
 * **Sensible defaults.** Not recursive, no organising, kebab-case, 3 words,
   3 candidates, state in `FOLDER/.pictonym`, a question before any
-  rename or undo. The only thing a first-time local user must supply is
+  rename or undo and before images go to a computer the user didn't name. The only thing a first-time local user must supply is
   `--model`.
 * **Each step points to the next.** assess ends with the exact rename
   command, rename ends with the exact undo command, and a failed check
